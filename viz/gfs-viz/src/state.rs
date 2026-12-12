@@ -98,8 +98,37 @@ pub struct Game {
     pub seq: u64,
 }
 
+/// One round of a language-model LoRA run (qwen-coder): scores, fit and what the round cost.
+#[derive(Clone, Default)]
+pub struct Lm {
+    pub round: i64,
+    pub model: String,
+    pub train_acc: f64,
+    pub heldout_acc: f64,
+    pub train_loss: f64,
+    pub heldout_loss: f64,
+    pub humaneval: Option<f64>,
+    pub start_humaneval: f64,
+    pub target: f64,
+    pub points: Option<f64>,
+    pub fit: String,
+    pub fit_why: String,
+    pub kept: Vec<String>,
+    pub round_usd: f64,
+    pub opus_usd: f64,
+    pub haiku_usd: f64,
+    pub opus_tokens: (i64, i64),
+    pub haiku_tokens: (i64, i64),
+    pub total_usd: f64,
+}
+
 #[derive(Default)]
 pub struct State {
+    /// the latest round of a qwen-coder run, and every round so far (for the cost table)
+    pub lm: Option<Lm>,
+    pub lm_rounds: Vec<Lm>,
+    /// what the run is doing right now ("round 2 candidate 1: step 40/150, train loss 0.61")
+    pub now: String,
     pub game: Option<Game>,
     pub layers: Vec<Layer>,
     pub editors: BTreeMap<String, Editor>,
@@ -551,6 +580,100 @@ impl State {
                     });
                 }
             }
+            "lm" => {
+                let c = e.v.get("cost").cloned().unwrap_or(Value::Null);
+                let cn = |k: &str| c.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let lm = Lm {
+                    round: e.num("round").unwrap_or(0.0) as i64,
+                    model: e.str("model"),
+                    train_acc: e.num("train_acc").unwrap_or(0.0),
+                    heldout_acc: e.num("heldout_acc").unwrap_or(0.0),
+                    train_loss: e.num("train_loss").unwrap_or(0.0),
+                    heldout_loss: e.num("heldout_loss").unwrap_or(0.0),
+                    humaneval: e.num("humaneval"),
+                    start_humaneval: e.num("start_humaneval").unwrap_or(0.0),
+                    target: e.num("target").unwrap_or(0.0),
+                    points: e.num("points"),
+                    fit: e.str("fit"),
+                    fit_why: e.str("fit_why"),
+                    kept: e
+                        .v
+                        .get("kept")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default(),
+                    round_usd: cn("round_usd"),
+                    opus_usd: cn("opus_usd"),
+                    haiku_usd: cn("haiku_usd"),
+                    // input counts every prompt token, cached or not
+                    opus_tokens: (
+                        (cn("opus_in") + cn("opus_cache_read") + cn("opus_cache_write")) as i64,
+                        cn("opus_out") as i64,
+                    ),
+                    haiku_tokens: (
+                        (cn("haiku_in") + cn("haiku_cache_read") + cn("haiku_cache_write")) as i64,
+                        cn("haiku_out") as i64,
+                    ),
+                    total_usd: cn("total_usd"),
+                };
+                self.round = lm.round;
+                self.cost_usd = self.cost_usd.max(lm.total_usd);
+                self.fit = lm.fit.clone();
+                if !lm.model.is_empty() {
+                    self.model = lm.model.clone();
+                }
+                let msg = format!(
+                    "round {}: HumanEval {}{} · held-out {:.1}% · {} · cost ${:.2}",
+                    lm.round,
+                    lm.humaneval.map(|v| format!("{:.1}%", v)).unwrap_or("?".into()),
+                    lm.points.map(|p| format!(" ({:+.1} pts)", p)).unwrap_or_default(),
+                    lm.heldout_acc,
+                    lm.fit,
+                    lm.round_usd
+                );
+                self.note(t, msg);
+                self.lm_rounds.retain(|r| r.round != lm.round);
+                self.lm_rounds.push(lm.clone());
+                self.lm = Some(lm);
+            }
+            "status" => {
+                self.now = e.str("text");
+            }
+            "lead" => {
+                let stage = e.str("stage");
+                let notes = e.str("notes");
+                if !notes.is_empty() {
+                    let short: String = notes.chars().take(160).collect();
+                    let msg = format!("Opus {}: {}", stage, short);
+                    self.note(t, msg);
+                }
+                if let Some(Value::Array(ps)) = e.v.get("problems") {
+                    for p in ps.iter().filter_map(|x| x.as_str()) {
+                        self.note(t, format!("code: {}", p));
+                    }
+                }
+                if let Some(Value::Array(cs)) = e.v.get("candidates") {
+                    for c in cs {
+                        let msg = format!(
+                            "Opus proposes {}: {}",
+                            c.get("name").and_then(|x| x.as_str()).unwrap_or("?"),
+                            c.get("spec").and_then(|x| x.as_str()).unwrap_or("")
+                        );
+                        self.note(t, msg);
+                    }
+                }
+            }
+            "candidate" => {
+                let msg = format!(
+                    "candidate {} {}: train {:.1}% · held-out {:.1}% · {}",
+                    e.str("n"),
+                    e.str("name"),
+                    e.num("train_acc").unwrap_or(0.0),
+                    e.num("heldout_acc").unwrap_or(0.0),
+                    e.str("fit")
+                );
+                self.note(t, msg);
+            }
             "score" => {
                 if let Some(value) = e.num("value") {
                     self.scores.push(Score { t, set: e.str("set"), version: e.str("version"), value });
@@ -673,5 +796,23 @@ mod tests {
         assert_eq!(s.candidates["r1"].status, Status::Accepted);
         assert_eq!(s.last_good, "v0");
         assert!(s.log.iter().any(|(_, m)| m.contains("would pass")));
+    }
+
+    #[test]
+    fn lm_round_and_status() {
+        let mut s = State::new(100);
+        s.apply(&ev(r#"{"t":1,"kind":"lm","round":2,"model":"Qwen2.5-Coder-0.5B","train_acc":41.2,"heldout_acc":33.0,"train_loss":0.61,"heldout_loss":0.72,"humaneval":30.5,"start_humaneval":28.0,"target":38.0,"points":2.5,"fit":"GOOD FIT","fit_why":"ok","kept":["a"],"cost":{"round_usd":1.25,"opus_usd":1.2,"haiku_usd":0.05,"opus_in":9000,"opus_out":3000,"haiku_in":40000,"haiku_out":2000,"total_usd":2.5}}"#));
+        s.apply(&ev(r#"{"t":2,"kind":"status","text":"round 3 candidate 1: step 10/100"}"#));
+        let lm = s.lm.as_ref().unwrap();
+        assert_eq!(lm.round, 2);
+        assert_eq!(lm.points, Some(2.5));
+        assert_eq!(lm.opus_tokens, (9000, 3000));
+        assert_eq!(s.cost_usd, 2.5);
+        assert_eq!(s.fit, "GOOD FIT");
+        assert_eq!(s.now, "round 3 candidate 1: step 10/100");
+        // a later round with no HumanEval measured keeps the field empty, not zero
+        s.apply(&ev(r#"{"t":3,"kind":"lm","round":3,"humaneval":null,"cost":{}}"#));
+        assert_eq!(s.lm.as_ref().unwrap().humaneval, None);
+        assert_eq!(s.lm_rounds.len(), 2);
     }
 }

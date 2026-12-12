@@ -12,6 +12,9 @@ calls at a time.
 How the team behaves, and the exact prompts the models get, are in **[AGENTS.md](AGENTS.md)**, with a worked
 example of one full round.
 
+A second, larger experiment lives in **[qwen-coder/](qwen-coder/README.md)**: Opus leads LoRA tuning of
+Qwen2.5-Coder 0.5B on HumanEval, on a Kaggle GPU, streamed live to gfs-viz on the Arch box.
+
 ## The task: Snake on a 10x10 grid
 
 The snake starts 3 long in the middle. Each step the network picks one of three moves: straight, turn left or
@@ -263,6 +266,7 @@ tinynet/feed.py        the gfs-viz event writer
 tools/standin_server.py  a local stand-in for the API, for testing without a key
 data/digits.npz        the 1,797 digit images
 viz/gfs-viz/           the Rust visualizer
+qwen-coder/            the Qwen2.5-Coder LoRA experiment: Kaggle notebook, Arch stream script, its own AGENTS.md
 viz/snake-replay.png   screenshots
 viz/team-replay.png
 ```

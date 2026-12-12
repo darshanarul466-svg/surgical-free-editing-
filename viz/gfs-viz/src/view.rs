@@ -411,9 +411,13 @@ fn side_panel(ui: &mut egui::Ui, app: &App) {
         ui.separator();
         game_panel(ui, app, g);
     }
+    if let Some(lm) = &s.lm {
+        ui.separator();
+        lm_panel(ui, s, lm);
+    }
     ui.separator();
     ui.label(egui::RichText::new(format!("Opus lead  →  {} editors", s.editors.len())).strong());
-    let eds_h = if s.game.is_some() { 120.0 } else { 230.0 };
+    let eds_h = if s.game.is_some() || s.lm.is_some() { 120.0 } else { 230.0 };
     egui::ScrollArea::vertical().id_salt("eds").max_height(eds_h).show(ui, |ui| {
         for (id, e) in &s.editors {
             let col = hsv(hue_for(id), 0.65, 1.0, 1.0);
@@ -470,6 +474,75 @@ fn side_panel(ui: &mut egui::Ui, app: &App) {
             ui.colored_label(col, format!("{:>6.0}s  {}", t - t0, m));
         }
     });
+}
+
+/// A language-model LoRA run (qwen-coder): where the score stands, train against held-out, the fit, and the
+/// API cost of every round.
+fn lm_panel(ui: &mut egui::Ui, s: &crate::state::State, lm: &crate::state::Lm) {
+    let good = Color32::from_rgb(120, 230, 150);
+    let warn = Color32::from_rgb(255, 200, 90);
+    let bad = Color32::from_rgb(255, 110, 100);
+    ui.label(egui::RichText::new(format!("{}   ·   round {}", lm.model, lm.round)).strong());
+    // the latest HumanEval measured; later rounds that kept nothing carry none
+    let he = s.lm_rounds.iter().rev().find_map(|r| r.humaneval);
+    let pts = s.lm_rounds.iter().rev().find_map(|r| r.points);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(he.map(|v| format!("HumanEval {:.1}%", v)).unwrap_or("HumanEval ?".into())).size(16.0));
+        if let Some(p) = pts {
+            let col = if p > 0.0 { good } else if p < 0.0 { bad } else { ui.visuals().text_color() };
+            ui.colored_label(col, egui::RichText::new(format!("{:+.1} points", p)).size(16.0).strong());
+        }
+    });
+    ui.weak(format!("start {:.1}%   ·   target {:.1}%", lm.start_humaneval, lm.target));
+    if lm.target > lm.start_humaneval {
+        let done = ((he.unwrap_or(lm.start_humaneval) - lm.start_humaneval) / (lm.target - lm.start_humaneval)) as f32;
+        ui.add(egui::ProgressBar::new(done.clamp(0.0, 1.0)).desired_height(6.0));
+    }
+    egui::Grid::new("lmgrid").num_columns(3).spacing([14.0, 2.0]).show(ui, |ui| {
+        ui.weak("");
+        ui.weak("accuracy");
+        ui.weak("loss");
+        ui.end_row();
+        ui.label("train MBPP");
+        ui.label(format!("{:.1}%", lm.train_acc));
+        ui.label(format!("{:.3}", lm.train_loss));
+        ui.end_row();
+        ui.label("held-out MBPP");
+        ui.label(format!("{:.1}%", lm.heldout_acc));
+        ui.label(format!("{:.3}", lm.heldout_loss));
+        ui.end_row();
+    });
+    let col = match lm.fit.as_str() {
+        "OVERFITTING" => bad,
+        "UNDERFITTING" => warn,
+        "GOOD FIT" => good,
+        _ => ui.visuals().text_color(),
+    };
+    ui.colored_label(col, egui::RichText::new(&lm.fit).strong());
+    if !lm.fit_why.is_empty() {
+        ui.weak(&lm.fit_why);
+    }
+    ui.label(egui::RichText::new("API cost per round").strong());
+    egui::ScrollArea::vertical().id_salt("lmcost").max_height(120.0).show(ui, |ui| {
+        egui::Grid::new("lmcost_grid").num_columns(4).spacing([10.0, 1.0]).show(ui, |ui| {
+            ui.weak("round");
+            ui.weak("Opus");
+            ui.weak("Haiku");
+            ui.weak("round $");
+            ui.end_row();
+            for r in s.lm_rounds.iter().rev().filter(|r| r.round > 0) {
+                ui.label(r.round.to_string());
+                ui.label(format!("${:.2}  {}k/{}k", r.opus_usd, r.opus_tokens.0 / 1000, r.opus_tokens.1 / 1000));
+                ui.label(format!("${:.3}  {}k/{}k", r.haiku_usd, r.haiku_tokens.0 / 1000, r.haiku_tokens.1 / 1000));
+                ui.label(format!("${:.2}", r.round_usd));
+                ui.end_row();
+            }
+        });
+    });
+    ui.weak(format!("total ${:.2}   ·   tokens shown as input k / output k", lm.total_usd));
+    if !s.now.is_empty() {
+        ui.colored_label(warn, format!("now: {}", s.now));
+    }
 }
 
 /// The side panel for a frame-gen training run.
