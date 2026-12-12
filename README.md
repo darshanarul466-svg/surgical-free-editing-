@@ -60,6 +60,33 @@ Measured here (30 rounds, seeds 0, 1 and 2, test accuracy, starting from 9-10%):
 | sgd | 95% to 97% |
 | team | not run with real models yet |
 
+## Quick start: one script
+
+`start.sh` loads your token from a local `.env`, opens the Rust viewer and starts the Opus + 8 Haiku run.
+
+```bash
+sudo pacman -S --needed python python-numpy git rustup base-devel mesa libxkbcommon libx11 libxcursor libxrandr libxi wayland
+rustup default stable
+git clone https://github.com/darshanarul466-svg/surgical-free-editing- tiny-net && cd tiny-net
+./start.sh setup        # once: .venv with the Agent SDK, builds the viewer, makes .env from .env.example
+claude setup-token      # prints a long-lived token for your Claude plan (see Credentials below if `claude` is missing)
+nano .env               # paste it after CLAUDE_CODE_OAUTH_TOKEN=
+./start.sh              # viewer opens, team runs 10 rounds
+```
+
+- `.env` is listed in `.gitignore`, so it never goes to GitHub. Only `.env.example`, with a placeholder, is in
+  the repo. `setup` makes `.env` readable by you only (`chmod 600`), and the script warns if it isn't.
+- The script reads only `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` from `.env`, as
+  plain `KEY=value` lines. It never runs the file as a script.
+- It stops with a clear message if no key is set, if both a token and an API key are set (the API key would be
+  billed), or if `setup` hasn't been run.
+- Any `run.py` option works: `./start.sh --editor team --rounds 3`, or `./start.sh --editor rules` for the free
+  baseline with no key. `NO_VIZ=1 ./start.sh` runs without the viewer.
+- Each run goes to `runs/<editor>-<time>/`. The viewer stays open after the run ends; close its window when you're
+  done. Ctrl-C stops the run.
+
+The sections below do the same steps by hand.
+
 ## Set up on the Arch box
 
 ```bash
@@ -76,10 +103,10 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/pip install claude-agent-sdk
 ```
 
-### Credentials: an environment variable only
+### Credentials
 
-The code reads credentials only from the environment. Nothing is saved in this folder, and `.gitignore` keeps
-`.env` files out of git anyway.
+The Python code reads credentials only from the environment. `start.sh` fills the environment from your local
+`.env`; by hand, export the variable as below. `.gitignore` keeps `.env` out of git.
 
 **On your Claude plan (no per-call charge, counts toward your plan's usage limits):**
 
@@ -183,6 +210,8 @@ file for reading later.
 ## Files
 
 ```
+start.sh               one command: loads .env, opens the viewer, starts the run (`./start.sh setup` first)
+.env.example           the template for your local .env (placeholder only; .env itself is gitignored)
 AGENTS.md              the roles, the rules, a worked round, and the prompts the models get
 CLAUDE.md              points Claude Code at AGENTS.md
 run.py                 the round loop, the judge and the command line
