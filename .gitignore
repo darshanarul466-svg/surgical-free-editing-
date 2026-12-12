@@ -1,0 +1,7 @@
+runs/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+viz/gfs-viz/target/
