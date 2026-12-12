@@ -1,5 +1,6 @@
 """Fast checks of the parts that need no model: formats, the code runner, the limits on Opus's settings,
-the fit verdict, the cost ledger, the prompts in AGENTS.md, and the stream with its receiver."""
+the fit verdict, the cost ledger, the prompts in AGENTS.md, the stream with its receiver, and the questions the
+notebook asks the Arch box (with a fake team, so no model is called)."""
 import json
 import os
 import socket
@@ -138,6 +139,85 @@ def test_stream_to_receiver():
         finally:
             rx.terminate()
             rx.wait(5)
+
+
+class FakeTeam:
+    """Stands in for team.Team on the Arch side: counts calls and records a cost like the real ledger."""
+    calls = []
+
+    def __init__(self, fill):
+        self.fill, self.ledger, self.notes = fill, team.Ledger(), ""
+
+    async def plan(self, rnd, report):
+        FakeTeam.calls.append(("plan", rnd))
+        self.ledger.add(rnd, "opus", 0.5, {"input_tokens": 1000, "output_tokens": 200})
+        self.notes = "try attention first"
+        return {"candidates": [], "notes": self.notes}, None
+
+    async def haikus(self, rnd, jobs):
+        FakeTeam.calls.append(("haikus", rnd))
+        self.ledger.add(rnd, "haiku", 0.01 * len(jobs), {"input_tokens": 500, "output_tokens": 50})
+        return {n: ({"kind": kind}, None) for n, kind, _ in jobs}
+
+    async def review(self, rnd, text):
+        FakeTeam.calls.append(("review", rnd))
+        return {"send": [], "notes": "none good"}, None
+
+
+def test_arch_brain_round_trip():
+    import threading
+    import http.server
+    sys.path.insert(0, os.path.join(ROOT, "arch"))
+    import brain
+    import receiver
+    from coderlab.remote import ArchUnreachable, RemoteTeam
+    FakeTeam.calls = []
+    with tempfile.TemporaryDirectory() as d:
+        b = brain.Brain(log=lambda m: None, team_factory=FakeTeam)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), receiver.make_handler(receiver.Store(d), "k" * 32, b))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        fill = {"MODEL": "stand-in", "N_LAYERS": 24, "N_HAIKU": 8, "MAX_CANDIDATES": 4}
+        try:
+            # a wrong key never reaches the team
+            try:
+                RemoteTeam(url, "wrong", "r1", fill, log=lambda m: None)
+                assert False, "wrong key accepted"
+            except ArchUnreachable as e:
+                assert "key" in str(e)
+            t = RemoteTeam(url, "k" * 32, "r1", fill, log=lambda m: None)
+            import anyio
+            out, err = anyio.run(t.plan, 1, "report text")
+            assert err is None and out["notes"] == "try attention first" and t.notes == "try attention first"
+            res = anyio.run(t.haikus, 1, [(1, "haiku-data", "pick"), (2, "haiku-report", "read")])
+            assert res[1][0]["kind"] == "haiku-data" and res[2][0]["kind"] == "haiku-report"
+            # the cost is measured on the Arch side and comes back with every answer
+            r = t.ledger.round(1)
+            assert abs(r["opus_usd"] - 0.5) < 1e-9 and abs(r["haiku_usd"] - 0.02) < 1e-9, r
+            assert r["opus_in"] == 1000
+            # asking the same question again (a retry after a dropped connection) does not call the team again
+            q = {"run": "r1", "id": "plan-x", "op": "plan", "round": 2, "report": "r"}
+            b.ask("r1", q)
+            b.ask("r1", q)
+            assert FakeTeam.calls.count(("plan", 2)) == 1, FakeTeam.calls
+            # questions outside the four allowed, or a Haiku asked to do something else, are refused
+            for bad in ({"op": "shell", "id": "a", "round": 1},
+                        {"op": "haikus", "id": "b", "round": 1, "jobs": [[1, "lead-plan", "x"]]},
+                        {"op": "plan", "id": "c", "round": 1, "report": "x" * 100_000},
+                        {"op": "start", "id": "d", "fill": {**fill, "N_HAIKU": 50}}):
+                try:
+                    b.ask("r1", bad)
+                    assert False, bad
+                except brain.BadQuestion:
+                    pass
+            # a run that never started is refused
+            try:
+                b.ask("other", {"op": "plan", "id": "e", "round": 1, "report": "x"})
+                assert False
+            except brain.BadQuestion:
+                pass
+        finally:
+            srv.shutdown()
 
 
 if __name__ == "__main__":

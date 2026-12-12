@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# The Arch side of the Qwen Coder run: receive the live events from Kaggle and show them in gfs-viz.
+# The Arch side of the Qwen Coder run. Opus and the eight Haikus run here, with your own Claude sign-in; Kaggle
+# only trains and scores, asks this box for each round's decisions, and streams its events here for gfs-viz.
 #
-#   ./arch/stream.sh setup     first time: make the stream key, build the viewer
-#   ./arch/stream.sh           start the receiver, a Cloudflare tunnel and the viewer, and print the two
-#                              values to paste into the Kaggle notebook's secrets
+#   ./arch/stream.sh setup     first time: Python venv with the Agent SDK, the stream key, the viewer
+#   ./arch/stream.sh           start the receiver (with Opus and the Haikus), a Cloudflare tunnel and the viewer,
+#                              and print the two values to paste into the Kaggle notebook's secrets
 #   ./arch/stream.sh replay runs/live-20261212-1530    open a finished run in the viewer again
 #
-# Nothing here needs your Claude token: the token lives only in the Kaggle secrets.
+# Your Claude sign-in: CLAUDE_CODE_OAUTH_TOKEN in the repo's .env (the same one tiny-net uses), or `claude` signed
+# in on this machine. It never leaves this box; Kaggle gets only the tunnel address and the stream key.
+# Optional: LEAD_EFFORT=high HAIKU_EFFORT=low MAX_USD=20 ./arch/stream.sh
 # Needs: python3, cloudflared (sudo pacman -S cloudflared), and cargo to build the viewer once.
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"   # the qwen-coder folder
@@ -15,6 +18,8 @@ cd "$here"
 VIZ="${GFS_VIZ:-../viz/gfs-viz/target/release/gfs-viz}"
 PORT="${GFS_PORT:-8787}"
 ENV_FILE=.env
+VENV=../.venv
+PY=$VENV/bin/python
 
 die() { echo "stream.sh: $*" >&2; exit 1; }
 
@@ -41,6 +46,8 @@ load_key() {
 case "${1:-}" in
 setup)
     command -v python3 >/dev/null || die "python3 is missing: sudo pacman -S python"
+    [[ -d "$VENV" ]] || python3 -m venv --system-site-packages "$VENV"
+    "$PY" -m pip install --upgrade claude-agent-sdk
     make_key
     if [[ ! -x "$VIZ" ]]; then
         command -v cargo >/dev/null || die "cargo is missing: sudo pacman -S rustup base-devel && rustup default stable"
@@ -60,6 +67,19 @@ replay)
 esac
 
 load_key
+# the Claude sign-in for Opus and the Haikus: only these KEY=VALUE lines are read from the repo's .env
+if [[ -f ../.env ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        k="${BASH_REMATCH[2]}"; v="${BASH_REMATCH[3]}"
+        v="${v%"${v##*[![:space:]]}"}"
+        if [[ "$v" =~ ^\"(.*)\"$ || "$v" =~ ^\'(.*)\'$ ]]; then v="${BASH_REMATCH[1]}"; fi
+        [[ -z "$v" || "$v" == paste-your-* ]] && continue
+        export "$k=$v"
+    done < ../.env
+fi
+[[ -x "$PY" ]] || die "no Python venv yet: run ./arch/stream.sh setup"
 command -v cloudflared >/dev/null || die "cloudflared is missing: sudo pacman -S cloudflared"
 [[ -x "$VIZ" ]] || die "viewer not built yet: run ./arch/stream.sh setup"
 
@@ -69,9 +89,11 @@ pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT INT TERM
 
-python3 arch/receiver.py --port "$PORT" --out "$out" >"$out/receiver.log" 2>&1 &
+brain_args=(--brain --lead-effort "${LEAD_EFFORT:-high}" --haiku-effort "${HAIKU_EFFORT:-low}")
+[[ -n "${MAX_USD:-}" ]] && brain_args+=(--max-usd "$MAX_USD")
+"$PY" -u arch/receiver.py --port "$PORT" --out "$out" "${brain_args[@]}" > >(tee "$out/receiver.log") 2>&1 &
 pids+=($!)
-sleep 1
+sleep 2
 kill -0 "${pids[0]}" 2>/dev/null || die "receiver did not start, see $out/receiver.log"
 
 # A quick tunnel: no Cloudflare account. Its address changes every time this script starts.
@@ -97,6 +119,7 @@ Paste these two into the Kaggle notebook (Add-ons > Secrets):
   GFS_STREAM_KEY = (the value after GFS_STREAM_KEY= in qwen-coder/.env)
 
 The address is new each time this script starts, so update GFS_STREAM_URL after a restart.
+Opus and the Haikus answer from this box; what they do and cost prints below.
 The viewer is open. Press Ctrl+C here to stop the receiver and the tunnel.
 MSG
 wait "${pids[0]}"

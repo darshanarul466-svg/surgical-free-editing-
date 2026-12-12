@@ -85,10 +85,12 @@ def check_credentials():
     if token and key:
         raise SystemExit("Both CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_API_KEY are set; keep one. The API key would be "
                          "billed per call.")
-    if not token and not key:
-        raise SystemExit("No credentials. Add a Kaggle secret CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) "
-                         "or ANTHROPIC_API_KEY.")
-    return "Claude plan token" if token else "API key"
+    if token or key:
+        return "Claude plan token" if token else "API key"
+    if os.path.exists(os.path.expanduser("~/.claude/.credentials.json")):
+        return "Claude Code sign-in"
+    raise SystemExit("No Claude sign-in on this machine. Put CLAUDE_CODE_OAUTH_TOKEN=... (from `claude setup-token`) "
+                     "in the repo's .env, or sign in with `claude` once.")
 
 
 class Ledger:

@@ -24,20 +24,23 @@ proposes the LoRA changes. Eight Haikus carry out the work it hands them (pickin
 failures) and never decide a change. A judge on problems nobody sees keeps a change only if it really helps.
 The whole setup, the roles and the target are in `qwen-coder/AGENTS.md` in the repo.
 
+**Where things run.** This notebook only trains and scores the model. Opus and the Haikus run on your Arch box
+with your own Claude sign-in: each round this notebook sends its results there and gets Opus's next change back,
+through the same tunnel that carries the live view. No Claude token goes into Kaggle.
+
 **Before you press Run all**
 
-1. Settings: Accelerator **GPU T4 x1** (or P100), Internet **on**.
-2. Add-ons > Secrets, attach these to this notebook:
-   - `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), or `ANTHROPIC_API_KEY`. Set only one.
-   - `GFS_STREAM_URL` and `GFS_STREAM_KEY`: printed by `./arch/stream.sh` on the Arch box. Leave both out to run
-     without the live view; everything is still saved in `/kaggle/working/run`.
+1. On the Arch box, start `./arch/stream.sh` and leave it running for the whole run.
+2. Settings: Accelerator **GPU T4 x1** (or P100), Internet **on**.
+3. Add-ons > Secrets, attach the two values `stream.sh` printed: `GFS_STREAM_URL` and `GFS_STREAM_KEY`.
+   The address changes each time `stream.sh` starts, so update `GFS_STREAM_URL` after a restart.
 
-Secrets are read into this session only and never printed.
+Everything is also saved in `/kaggle/working/run`.
 """),
     md("## 1. GPU check and install"),
     code("""
 !nvidia-smi --query-gpu=name,memory.total --format=csv
-!pip install -q -U claude-agent-sdk "transformers>=4.56" datasets accelerate
+!pip install -q -U "transformers>=4.56" datasets accelerate anyio
 """),
     md("## 2. Get the experiment code"),
     code(f"""
@@ -50,63 +53,58 @@ else:
 LAB = os.path.join(REPO_DIR, "qwen-coder")
 print(subprocess.run(["git", "-C", REPO_DIR, "log", "-1", "--format=%h %s"], capture_output=True, text=True).stdout)
 """),
-    md("## 3. Secrets"),
+    md("## 3. The Arch box's address and key"),
     code("""
 from kaggle_secrets import UserSecretsClient
 
 _secrets = UserSecretsClient()
-for name in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "GFS_STREAM_URL", "GFS_STREAM_KEY"):
+for name in ("GFS_STREAM_URL", "GFS_STREAM_KEY"):
     try:
         value = (_secrets.get_secret(name) or "").strip()
     except Exception:
         value = ""
     if value:
         os.environ[name] = value
-    else:
-        os.environ.pop(name, None)
-    print(f"{name:24} {'set' if value else 'not set'}")
-
-if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") and os.environ.get("ANTHROPIC_API_KEY"):
-    os.environ.pop("ANTHROPIC_API_KEY")
-    print("Both were set: using CLAUDE_CODE_OAUTH_TOKEN, so the API key is not billed.")
-if bool(os.environ.get("GFS_STREAM_URL")) != bool(os.environ.get("GFS_STREAM_KEY")):
-    os.environ.pop("GFS_STREAM_URL", None)
-    os.environ.pop("GFS_STREAM_KEY", None)
-    print("Only one of GFS_STREAM_URL and GFS_STREAM_KEY is set: running without the live view.")
-assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY"), "add a Claude secret first"
+    print(f"{name:16} {'set' if value else 'NOT SET'}")
+assert os.environ.get("GFS_STREAM_URL") and os.environ.get("GFS_STREAM_KEY"), "add both secrets first (step 3 above)"
 """),
-    md("## 4. Can Kaggle reach the Arch box?"),
+    md("## 4. Is the Arch box ready?"),
     code("""
-import urllib.request
+import json, urllib.error, urllib.request
 
-url = os.environ.get("GFS_STREAM_URL", "").rstrip("/")
-if not url:
-    print("No GFS_STREAM_URL: running without the live view.")
-else:
-    try:
-        with urllib.request.urlopen(url + "/health", timeout=15) as r:
-            print("Arch receiver reachable:", r.status == 200)
-    except Exception as e:
-        print("Arch receiver NOT reachable:", type(e).__name__, "- is ./arch/stream.sh running, and is the URL current?")
+url = os.environ["GFS_STREAM_URL"].rstrip("/")
+req = urllib.request.Request(url + "/ask", data=b'{"op": "check"}', method="POST",
+                             headers={"Authorization": "Bearer " + os.environ["GFS_STREAM_KEY"]})
+try:
+    urllib.request.urlopen(req, timeout=20)
+    ready = False
+except urllib.error.HTTPError as e:
+    ready = e.code == 400          # the key was accepted and Opus is listening; "check" is not a real question
+    if e.code == 401:
+        print("The Arch box refused the key: copy GFS_STREAM_KEY from qwen-coder/.env again.")
+    elif e.code == 404:
+        print("The Arch box is receiving, but Opus is not running there: start it with ./arch/stream.sh")
+except Exception as e:
+    print("Can't reach the Arch box:", type(e).__name__, "- is ./arch/stream.sh running, and is the URL current?")
+print("Arch box ready:", ready)
+assert ready
 """),
     md("""
 ## 5. Run
 
 The first step measures the starting model on HumanEval, held-out MBPP and train MBPP. Then each round: Opus plans
-up to four LoRA candidates, Haikus do their jobs, each candidate is trained and scored, Opus picks which go to the
-judge, and the judge keeps or rejects them. Progress prints here and streams to the Arch box.
+up to four LoRA candidates, Haikus do their jobs, each candidate is trained and scored here, Opus picks which go to
+the judge, and the judge keeps or rejects them. Progress prints here and streams to the Arch box. If the Arch box
+stops answering, the run waits up to an hour, then stops with everything so far saved.
 """),
     code("""
 ROUNDS = 8              # Opus rounds after the starting measurement
-LEAD_EFFORT = "high"    # Opus thinking effort
 OUT = "/kaggle/working/run"
 
-!cd {LAB} && python run.py --rounds {ROUNDS} --lead-effort {LEAD_EFFORT} --out {OUT} --cache /kaggle/working/sets.json
+!cd {LAB} && python run.py --rounds {ROUNDS} --out {OUT} --cache /kaggle/working/sets.json
 """),
     md("## 6. Results"),
     code("""
-import json
-
 res = json.load(open(os.path.join(OUT, "results.json")))
 print(f"{'round':>5} {'HumanEval':>9} {'points':>7} {'held-out':>8} {'train':>6}  {'fit':13} {'round $':>8}")
 for r in res["rounds"]:
@@ -114,11 +112,11 @@ for r in res["rounds"]:
     pts = "-" if r.get("points") is None else f"{r['points']:+.1f}"
     print(f"{r['round']:>5} {he:>9} {pts:>7} {r['heldout_acc']:>8.1f} {r['train_acc']:>6.1f}  {r['fit']:13} "
           f"{r['cost'].get('round_usd', 0):>8.2f}")
-print(f"total API cost ${res['total_usd']:.2f}   ·   files in {OUT}: events.jsonl, results.json")
+print(f"total API cost ${res['total_usd']:.2f} (measured on the Arch box)   ·   files in {OUT}")
 """),
     md("""
-To watch this run again later on the Arch box, download `events.jsonl` from the output and run
-`./arch/stream.sh replay <folder with events.jsonl>`.
+To watch this run again later on the Arch box: `./arch/stream.sh replay runs/live-…`, or the `events.jsonl`
+downloaded from this notebook's output.
 """),
 ]
 

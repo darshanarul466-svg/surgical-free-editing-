@@ -23,6 +23,12 @@ parts Opus hands them. Code trains, measures and judges.
 
 Haiku 2i-1 and Haiku 2i work for Opus's candidate i. A Haiku with no job in a round stays idle.
 
+**Where each part runs.** The model is trained and scored on a Kaggle GPU. Opus and the Haikus run on the Arch box
+(`arch/brain.py`, started by `arch/stream.sh`) with the owner's own Claude sign-in, which never goes into Kaggle.
+At each step that needs a model, the notebook sends its question (the report, the Haiku jobs, the review) through
+the tunnel, and the Arch box sends back the answer and what the calls cost. The Arch box accepts only these four
+kinds of question, with size limits, and the prompts come from this file on the Arch box, not from Kaggle.
+
 **The target.** Opus is told its target: HumanEval 10 points above the score code measures for the starting model.
 It is there to aim at.
 
@@ -83,15 +89,15 @@ Each rule is enforced by code:
 6. **Review** (Opus): sends candidates to the judge, in order, or rejects them, with a reason for each.
 7. **Judge** (code): as in rule 5. If anything was kept, code scores the new model on all train, held-out and
    HumanEval problems.
-8. Code records the round's cost: Opus and Haiku dollars and tokens, from the Agent SDK.
+8. Code records the round's cost: Opus and Haiku dollars and tokens, measured by the Agent SDK on the Arch box.
 
 That is up to 10 model calls a round: 2 Opus, up to 8 Haiku. On a Claude plan the dollar figure is the SDK's
 estimate of what the same calls would cost on the API.
 
 ## What you see on the Arch box
 
-The notebook sends every event as it happens to a small receiver on your Arch box (through a Cloudflare quick
-tunnel), and gfs-viz shows it live: the 24 layers with the 7 modules of each, where each candidate's change lands
+The notebook sends every event as it happens to the receiver on your Arch box (through the same Cloudflare quick
+tunnel that carries Opus's questions), and gfs-viz shows it live: the 24 layers with the 7 modules of each, where each candidate's change lands
 and how far each layer has moved, Opus and the eight Haikus at work, and a side panel with, per round:
 
 - HumanEval now, at the start and the target, and the points gained

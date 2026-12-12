@@ -13,7 +13,8 @@ How the team behaves, and the exact prompts the models get, are in **[AGENTS.md]
 example of one full round.
 
 A second, larger experiment lives in **[qwen-coder/](qwen-coder/README.md)**: Opus leads LoRA tuning of
-Qwen2.5-Coder 0.5B on HumanEval, on a Kaggle GPU, streamed live to gfs-viz on the Arch box.
+Qwen2.5-Coder 0.5B on HumanEval. The model trains on a Kaggle GPU, Opus and the Haikus run on the Arch box, and
+it all streams live to gfs-viz.
 
 ## The task: Snake on a 10x10 grid
 
