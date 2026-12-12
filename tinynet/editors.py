@@ -1,8 +1,9 @@
 """Editors propose candidates (lists of edits from edits.py). The judge in run.py decides.
 
-- RandomEditor: random search, free. Small Gaussian nudges to a few neurons; the judge keeps what helps.
-- RulesEditor: a fixed script, free. Always does the obvious thing with the same ops the Haiku editors have.
-- report(): the plain-text picture of the network that the lead, the editors and the rules work from. Build set only.
+- RandomEditor: random search, free, any task. Small Gaussian nudges to a few neurons; the judge keeps what helps.
+- RulesEditor: digits, a fixed script, free. Always does the obvious thing with the Haiku editors' ops.
+- SnakeRulesEditor: snake, a fixed script, free. Plants a hand-built circuit with set_incoming in round 1.
+- report(): the digits report the lead and the editors read (the snake report is in tasks.py). Build set only.
 """
 import numpy as np
 
@@ -77,6 +78,7 @@ class RandomEditor:
         self.tries = tries
 
     def propose(self, net, data, history, k):
+        SIZES = net.sizes
         out = []
         for _ in range(self.tries):
             layer = int(self.rng.integers(1, 4))
@@ -130,3 +132,35 @@ class RulesEditor:
         if len(self.tried) > 60:
             self.tried.clear()
         return cands[:k], 0.0
+
+
+class SnakeRulesEditor:
+    """Round 1: wire a readable circuit by hand (blocked cells and apple direction -> relays -> moves), the same
+    thing a hand-written player does. Later rounds: small random nudges to the outputs."""
+    name = "rules"
+    max_ops = 20
+
+    def __init__(self, seed=0):
+        self.rng = np.random.default_rng(seed + 2000)
+        self.done = False
+
+    def propose(self, net, data, history, k):
+        from . import snake as S
+        if not self.done:
+            self.done = True
+            feats = [S.I_AHEAD, S.I_LEFT, S.I_RIGHT, S.I_APPLE, S.I_APPLE + 2, S.I_APPLE + 3, S.I_APPLE + 1]
+            ed = [{"op": "set_incoming", "layer": 1, "neuron": i, "weights": {str(f): 1.0}, "bias": 0}
+                  for i, f in enumerate(feats)]
+            ed += [{"op": "set_incoming", "layer": 2, "neuron": i, "weights": {str(i): 1.0}, "bias": 0}
+                   for i in range(len(feats))]
+            ed += [{"op": "set_incoming", "layer": 3, "neuron": 0, "weights": {"0": -3.0, "3": 1.0}, "bias": 0.1},
+                   {"op": "set_incoming", "layer": 3, "neuron": 1, "weights": {"1": -3.0, "4": 1.0, "6": 0.5}, "bias": 0},
+                   {"op": "set_incoming", "layer": 3, "neuron": 2, "weights": {"2": -3.0, "5": 1.0, "6": 0.5},
+                    "bias": -0.01}]
+            return [{"hypothesis": "hand-built circuit: avoid blocked cells, turn toward the apple", "edits": ed}], 0.0
+        out = []
+        for _ in range(k):
+            out.append({"hypothesis": "small nudge to the move outputs",
+                        "edits": [{"op": "perturb", "layer": 3, "neurons": [int(self.rng.integers(3))],
+                                   "scale": 0.1, "seed": int(self.rng.integers(0, 2**31 - 1))}]})
+        return out, 0.0

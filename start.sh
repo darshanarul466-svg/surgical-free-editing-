@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # One command for the Arch box: load your key from .env, open the Rust viewer,
-# start the Opus + 8 Haiku run on the tiny network.
+# start the Opus + 8 Haiku run on the tiny network (it learns to play Snake).
 #
 #   ./start.sh setup          first time: Python venv + Agent SDK, build the viewer
 #   ./start.sh                run the team for 10 rounds with the viewer open
 #   ./start.sh --rounds 3     any run.py option works (see python3 run.py -h)
 #   ./start.sh --editor rules free baseline, no key needed
+#   ./start.sh --task digits  the older handwritten-digits task instead of Snake
 #   NO_VIZ=1 ./start.sh       run without opening the viewer
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
@@ -43,12 +44,16 @@ fi
 
 # Default run: the team. Any arguments go to run.py.
 args=("$@")
-[[ ${#args[@]} -gt 0 ]] || args=(--editor team --rounds 10)
-editor=random
+[[ ${#args[@]} -gt 0 ]] || args=(--rounds 10)
+editor=""; task=snake
 for ((i = 0; i < ${#args[@]}; i++)); do
     [[ "${args[i]}" == --editor ]] && editor="${args[i+1]:-}"
     [[ "${args[i]}" == --editor=* ]] && editor="${args[i]#--editor=}"
+    [[ "${args[i]}" == --task ]] && task="${args[i+1]:-}"
+    [[ "${args[i]}" == --task=* ]] && task="${args[i]#--task=}"
 done
+# No --editor given: the team, as the comment at the top says.
+[[ -n "$editor" ]] || { editor=team; args=(--editor team "${args[@]}"); }
 
 [[ -x "$PY" ]] || die "no .venv yet: run ./start.sh setup first"
 if [[ "$editor" == team ]]; then
@@ -65,7 +70,7 @@ if [[ -z "${NO_VIZ:-}" && ! -x "$VIZ" ]]; then
     die "viewer not built yet: run ./start.sh setup (or NO_VIZ=1 ./start.sh to skip it)"
 fi
 
-out="runs/${editor}-$(date +%Y%m%d-%H%M%S)"
+out="runs/${task}-${editor}-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 : > "$out/events.jsonl"
 

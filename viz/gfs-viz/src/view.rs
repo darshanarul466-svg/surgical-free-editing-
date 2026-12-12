@@ -59,6 +59,8 @@ pub struct Anim {
     web: Arc<Mesh>,
     fx: Arc<Mesh>,
     lines_drawn: usize,
+    game_seq: u64,
+    game_start: f32,
 }
 
 fn hash(a: u32, b: u32, c: u32) -> f32 {
@@ -94,6 +96,8 @@ impl Anim {
             web: Arc::new(Mesh::default()),
             fx: Arc::new(Mesh::default()),
             lines_drawn: 0,
+            game_seq: 0,
+            game_start: 0.0,
         };
         a.rebuild(crate::state::LAYERS, &[ROWS; MAX_LAYERS]);
         a
@@ -330,6 +334,11 @@ pub fn draw(app: &mut App, root: &mut egui::Ui) {
         a.dt = now.duration_since(a.last).as_secs_f32().clamp(0.0, 0.1);
         a.last = now;
         a.time = now.duration_since(a.start).as_secs_f32();
+        let seq = app.state.game.as_ref().map(|g| g.seq).unwrap_or(0);
+        if seq != a.game_seq {
+            a.game_seq = seq;
+            a.game_start = a.time;
+        }
     }
 
     egui::Panel::bottom("controls").show(root, |ui| {
@@ -398,9 +407,14 @@ fn side_panel(ui: &mut egui::Ui, app: &App) {
     ui.separator();
     ui.label(egui::RichText::new("Scores (judge only)").strong());
     timeline(ui, app);
+    if let Some(g) = &s.game {
+        ui.separator();
+        game_panel(ui, app, g);
+    }
     ui.separator();
     ui.label(egui::RichText::new(format!("Opus lead  →  {} editors", s.editors.len())).strong());
-    egui::ScrollArea::vertical().id_salt("eds").max_height(230.0).show(ui, |ui| {
+    let eds_h = if s.game.is_some() { 120.0 } else { 230.0 };
+    egui::ScrollArea::vertical().id_salt("eds").max_height(eds_h).show(ui, |ui| {
         for (id, e) in &s.editors {
             let col = hsv(hue_for(id), 0.65, 1.0, 1.0);
             let busy = app.anim.eds.get(id).map(|x| x.busy).unwrap_or(0.0);
@@ -945,6 +959,50 @@ fn agents(app: &mut App, painter: &egui::Painter, opus: Pos2) {
             painter.text(p + Vec2::new(0.0, -r - 4.0), Align2::CENTER_BOTTOM, badge, FontId::monospace(8.5), bc.gamma_multiply(0.6 + 0.4 * ea.busy));
         }
     }
+}
+
+/// The latest game the network played (tiny-net's Snake), animated at 12 steps a second, then held for 2 s.
+fn game_panel(ui: &mut egui::Ui, app: &App, g: &crate::state::Game) {
+    let n = g.frames.len().max(1);
+    let fps = 12.0;
+    let cycle = n as f32 / fps + 2.0;
+    let t = (app.anim.time - app.anim.game_start).max(0.0) % cycle;
+    let i = ((t * fps) as usize).min(n - 1);
+    let frame = &g.frames[i];
+    let apples_now = if i + 1 == n { g.apples } else { frame_len(frame) as i64 - 3 };
+    let end = if i + 1 < n { String::new() } else if g.crashed { "  ·  crashed".into() } else { "  ·  game over".into() };
+    ui.label(egui::RichText::new(format!("Snake  ·  round {}  ·  {}", g.round, g.version)).strong());
+    ui.label(format!("step {} of {}  ·  apples {}  (final {}){}", i, n - 1, apples_now.max(0), g.apples, end));
+    let rows = frame.len().max(1);
+    let cols = frame.iter().map(|r| r.chars().count()).max().unwrap_or(1).max(1);
+    let side = (ui.available_width() - 20.0).min(190.0);
+    let (resp, p) = ui.allocate_painter(Vec2::new(ui.available_width(), side), egui::Sense::hover());
+    let cell = side / rows.max(cols) as f32;
+    let origin = Pos2::new(resp.rect.center().x - cell * cols as f32 / 2.0, resp.rect.top());
+    let board = Rect::from_min_size(origin, Vec2::new(cell * cols as f32, cell * rows as f32));
+    p.rect_filled(board.expand(2.0), 4.0, Color32::from_rgb(14, 18, 34));
+    p.rect_stroke(board.expand(2.0), 4.0, Stroke::new(1.0, Color32::from_rgb(70, 90, 140)), egui::StrokeKind::Outside);
+    for (y, row) in frame.iter().enumerate() {
+        for (x, ch) in row.chars().enumerate() {
+            let r = Rect::from_min_size(origin + Vec2::new(x as f32 * cell, y as f32 * cell), Vec2::splat(cell)).shrink(1.0);
+            match ch {
+                'H' => {
+                    p.rect_filled(r, 3.0, Color32::from_rgb(255, 196, 110));
+                }
+                'o' => {
+                    p.rect_filled(r, 2.0, Color32::from_rgb(110, 200, 150));
+                }
+                '*' => {
+                    p.circle_filled(r.center(), cell * 0.35, Color32::from_rgb(255, 90, 90));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn frame_len(frame: &[String]) -> usize {
+    frame.iter().map(|r| r.chars().filter(|c| *c == 'o' || *c == 'H').count()).sum()
 }
 
 fn timeline(ui: &mut egui::Ui, app: &App) {

@@ -86,8 +86,21 @@ pub struct Score {
     pub value: f64,
 }
 
+/// One game of a 2D task (tiny-net's Snake), frame by frame: rows of '.', 'o' body, 'H' head, '*' apple.
+#[derive(Clone, Default)]
+pub struct Game {
+    pub frames: Vec<Vec<String>>,
+    pub round: i64,
+    pub version: String,
+    pub apples: i64,
+    pub crashed: bool,
+    /// goes up with every new game, so the view restarts its animation
+    pub seq: u64,
+}
+
 #[derive(Default)]
 pub struct State {
+    pub game: Option<Game>,
     pub layers: Vec<Layer>,
     pub editors: BTreeMap<String, Editor>,
     pub candidates: BTreeMap<String, Candidate>,
@@ -514,6 +527,30 @@ impl State {
                 let msg = format!("phase: {}", name.replace('_', " "));
                 self.note(t, msg);
             }
+            "game" => {
+                let frames: Vec<Vec<String>> = e
+                    .v
+                    .get("frames")
+                    .and_then(|f| f.as_array())
+                    .map(|fs| {
+                        fs.iter()
+                            .filter_map(|fr| fr.as_array())
+                            .map(|rows| rows.iter().filter_map(|r| r.as_str().map(String::from)).collect())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !frames.is_empty() {
+                    let seq = self.game.as_ref().map(|g| g.seq + 1).unwrap_or(1);
+                    self.game = Some(Game {
+                        frames,
+                        round: e.num("round").unwrap_or(0.0) as i64,
+                        version: e.str("version"),
+                        apples: e.num("apples").unwrap_or(0.0) as i64,
+                        crashed: e.boolean("crashed"),
+                        seq,
+                    });
+                }
+            }
             "score" => {
                 if let Some(value) = e.num("value") {
                     self.scores.push(Score { t, set: e.str("set"), version: e.str("version"), value });
@@ -571,6 +608,18 @@ mod tests {
         s.apply(&ev(r#"{"t":2,"kind":"judge","candidate":"r1","accepted":true,"version_after":"v9"}"#));
         assert_eq!(s.last_good, "v0");
         assert_eq!(s.layers[3].accepted, 0);
+    }
+
+    #[test]
+    fn game_frames() {
+        let mut s = State::new(100);
+        s.apply(&ev(r#"{"t":1,"kind":"game","round":2,"version":"v3","apples":1,"crashed":true,"frames":[["H.*",".o."],["oH*","..."]]}"#));
+        let g = s.game.as_ref().unwrap();
+        assert_eq!(g.frames.len(), 2);
+        assert_eq!(g.frames[1][0], "oH*");
+        assert_eq!((g.round, g.apples, g.crashed, g.seq), (2, 1, true, 1));
+        s.apply(&ev(r#"{"t":2,"kind":"game","frames":[["H"]]}"#));
+        assert_eq!(s.game.as_ref().unwrap().seq, 2);
     }
 
     #[test]

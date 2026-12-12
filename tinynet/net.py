@@ -1,13 +1,14 @@
-"""A tiny numpy MLP: 64 pixels -> 96 -> 32 -> 10 digits, 9,674 weights and biases.
+"""A tiny numpy MLP with three weight layers. Sizes depend on the task (see tasks.py):
+snake 56 -> 96 -> 48 -> 3 (10,275 weights and biases), digits 64 -> 96 -> 32 -> 10 (9,674).
 
-Neuron layers are numbered 0 (the 64 input pixels) to 3 (the 10 outputs).
+Neuron layers are numbered 0 (the inputs) to 3 (the outputs).
 Weight matrix W[k] (k = 1, 2, 3) feeds neuron layer k from neuron layer k-1,
 with shape (fan_in, fan_out), so W[k][i, j] is the link from neuron i in layer k-1
 to neuron j in layer k. b[k] holds the biases of neuron layer k.
 """
 import numpy as np
 
-SIZES = [64, 96, 32, 10]
+SIZES = [64, 96, 32, 10]  # the digits network; each Net knows its own sizes
 
 
 def load_digits(path):
@@ -31,12 +32,16 @@ class Net:
         self.W = W  # dict k -> array
         self.b = b
 
+    @property
+    def sizes(self):
+        return [self.W[1].shape[0]] + [self.W[k].shape[1] for k in sorted(self.W)]
+
     @staticmethod
-    def random(seed=0):
+    def random(seed=0, sizes=SIZES):
         rng = np.random.default_rng(seed)
         W, b = {}, {}
-        for k in range(1, len(SIZES)):
-            fi, fo = SIZES[k - 1], SIZES[k]
+        for k in range(1, len(sizes)):
+            fi, fo = sizes[k - 1], sizes[k]
             W[k] = (rng.standard_normal((fi, fo)) * np.sqrt(2.0 / fi)).astype(np.float32)
             b[k] = np.zeros(fo, np.float32)
         return Net(W, b)
@@ -51,7 +56,7 @@ class Net:
         """Returns the activations of every neuron layer: [x, h1, h2, logits]."""
         acts = [x]
         h = x
-        last = len(SIZES) - 1
+        last = len(self.W)
         for k in range(1, last + 1):
             z = h @ self.W[k] + self.b[k]
             h = z if k == last else np.maximum(z, 0.0)
@@ -72,13 +77,13 @@ class Net:
     @staticmethod
     def load(path):
         d = np.load(path)
-        ks = range(1, len(SIZES))
+        ks = range(1, 1 + sum(1 for n in d.files if n.startswith("W")))
         return Net({k: d[f"W{k}"] for k in ks}, {k: d[f"b{k}"] for k in ks})
 
     def sgd_epoch(self, x, y, lr=0.1, batch=32, rng=None):
         """One epoch of plain minibatch gradient descent (the reference baseline, not used by any editor)."""
         rng = rng or np.random.default_rng(0)
-        last = len(SIZES) - 1
+        last = len(self.W)
         order = rng.permutation(len(y))
         for s in range(0, len(y), batch):
             i = order[s:s + batch]

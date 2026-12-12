@@ -2,7 +2,8 @@
 """A local stand-in for the Claude API, to test the team's plumbing with no key and no cost.
 
 It plays the lead and the eight editors with fixed, scripted rules (it is not a model). Editor 8 deliberately
-reaches outside its region, so you can see the code drop it.
+reaches outside its region, so you can see the code drop it. On Snake, round 1 has five editors build one
+circuit together (blocked cells and apple direction -> relays -> moves), judged as one group.
 
   python3 tools/standin_server.py 8765 &
   ANTHROPIC_BASE_URL=http://127.0.0.1:8765 ANTHROPIC_API_KEY=standin-no-real-key \\
@@ -56,12 +57,84 @@ def plan(report, rnd_hint):
     out.append({"agent": 8, "layer": 2, "first_neuron": 28, "last_neuron": 31,
                 "task": f"separate {pairs[0][0]} from {pairs[0][1]} in neurons 28-31",
                 "evidence": "top mistake"})
+    for a in out:
+        a["group"] = ""
     return {"notes": "stand-in lead: confusions to layer 2, weak outputs to layer 3", "assignments": out}
 
 
+def snake_plan(rnd):
+    A = lambda ag, L, lo, hi, task, group="": {"agent": ag, "layer": L, "first_neuron": lo, "last_neuron": hi,
+                                              "task": task, "evidence": "the situation table in the report",
+                                              "group": group}
+    if rnd == 1:
+        out = [A(1, 1, 0, 3, "detect inputs 17, 23, 25, 49 with neurons 0-3, one input each", "circuit"),
+               A(4, 1, 4, 6, "detect inputs 51, 52, 50 with neurons 4-6, one input each", "circuit"),
+               A(2, 2, 0, 3, "copy layer-1 neurons 0-3 into layer-2 neurons 0-3", "circuit"),
+               A(5, 2, 4, 6, "copy layer-1 neurons 4-6 into layer-2 neurons 4-6", "circuit"),
+               A(3, 3, 0, 2, "set the moves from relays 0-6: avoid blocked cells, turn toward the apple", "circuit"),
+               A(6, 2, 20, 23, "nudge neurons 20-23"), A(7, 1, 40, 47, "nudge neurons 40-47"),
+               A(8, 2, 30, 33, "nudge neurons 30-33")]
+    else:
+        out = [A(ag, 2 if ag % 2 else 1, 4 * ag + 8, 4 * ag + 11, f"nudge neurons {4 * ag + 8}-{4 * ag + 11}") for ag in range(1, 8)]
+        out.append(A(8, 2, 44, 47, "nudge neurons 44-47"))
+    return {"notes": "stand-in lead: build the circuit in round 1, then nudge", "assignments": out}
+
+
+def snake_edit(ag, L, lo, hi, task):
+    if ag == 8:
+        return {"claim": "fewer crashes", "edits_json": json.dumps([{"op": "set_bias", "layer": L, "neuron": 0,
+                                                                      "delta": 0.5}])}
+    m = re.search(r"detect inputs ([\d, ]+) with", task)
+    if m:
+        ins = [int(v) for v in m.group(1).split(",")]
+        ed = [{"op": "set_incoming", "layer": 1, "neuron": lo + k, "weights": {str(i): 1.0}, "bias": 0}
+              for k, i in enumerate(ins)]
+        return {"claim": "these neurons now report blocked cells and the apple's direction", "edits_json": json.dumps(ed)}
+    m = re.search(r"copy layer-1 neurons (\d+)-(\d+)", task)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        ed = [{"op": "set_incoming", "layer": 2, "neuron": lo + k, "weights": {str(a + k): 1.0}, "bias": 0}
+              for k in range(b - a + 1)]
+        return {"claim": "relays pass the detectors up", "edits_json": json.dumps(ed)}
+    if "set the moves" in task:
+        ed = [{"op": "set_incoming", "layer": 3, "neuron": 0, "weights": {"0": -3, "3": 1}, "bias": 0.1},
+              {"op": "set_incoming", "layer": 3, "neuron": 1, "weights": {"1": -3, "4": 1, "6": 0.5}, "bias": 0},
+              {"op": "set_incoming", "layer": 3, "neuron": 2, "weights": {"2": -3, "5": 1, "6": 0.5}, "bias": -0.01}]
+        return {"claim": "no moves into blocked cells, turns toward the apple", "edits_json": json.dumps(ed)}
+    return {"claim": "small change, maybe fewer crashes",
+            "edits_json": json.dumps([{"op": "perturb", "layer": L, "neurons": list(range(lo, hi + 1)),
+                                       "scale": 0.1, "seed": 1000 * ag + lo}])}
+
+
+def snake_review(text):
+    gains, grouped, send, reject = {}, set(), [], []
+    for m in re.finditer(r"\nEditor (\d+), .*?(?=\nEditor |\nGroup |\nPick which)", text, re.S):
+        mm = re.search(r"\(fitness ([+-][\d.]+)\)", m.group(0))
+        if mm:
+            gains[int(m.group(1))] = float(mm.group(1))
+    for m in re.finditer(r"\nGroup (\S+) \(editors ([\d, ]+)\) applied together, measured on build: .*?\(fitness ([+-][\d.]+)\)",
+                         text):
+        ags = [int(v) for v in m.group(2).split(",")]
+        grouped.update(ags)
+        if float(m.group(3)) > 0:
+            send.append({"agents": ags, "reason": f"group {m.group(1)} measured fitness {m.group(3)} together"})
+        else:
+            reject += [{"agent": ag, "reason": "the group's measured fitness did not go up"} for ag in ags]
+    for ag, d in sorted(gains.items(), key=lambda kv: -kv[1]):
+        if ag in grouped:
+            continue
+        if d > 0:
+            send.append({"agents": [ag], "reason": f"measured fitness {d:+.3f}"})
+        else:
+            reject.append({"agent": ag, "reason": f"measured fitness {d:+.3f} does not back the claim"})
+    return {"notes": "stand-in review: sent what the measurements back", "send": send, "reject": reject}
+
+
 def edit(report):
-    m = re.search(r"You are editor (\d+)\. Your region: layer (\d) \S+(?: \(digits\))? (\d+)-(\d+)", report)
+    m = re.search(r"You are editor (\d+)\. Your region: layer (\d) .*?(\d+)-(\d+)\.\n", report)
     ag, L, lo, hi = (int(g) for g in m.groups())
+    if "Build games:" in report:
+        return snake_edit(ag, L, lo, hi, re.search(r"Your task from the lead: (.*)", report).group(1))
     worst = worst_digits(report)
     task = re.search(r"Your task from the lead: (.*)", report).group(1)
     if ag == 8:  # misbehaves on purpose: touches a neuron outside its region
@@ -91,7 +164,7 @@ def review(text):
         if mm:
             rows.append((float(mm.group(1)), ag))
     rows.sort()
-    send = [{"agent": ag, "reason": f"measured cross-entropy change {d:+.4f} backs the claim"} for d, ag in rows if d < 0]
+    send = [{"agents": [ag], "reason": f"measured cross-entropy change {d:+.4f} backs the claim"} for d, ag in rows if d < 0]
     reject = [{"agent": ag, "reason": f"measured cross-entropy change {d:+.4f} does not back the claim"}
               for d, ag in rows if d >= 0]
     return {"notes": "stand-in review: sent the candidates whose measured loss went down", "send": send,
@@ -103,12 +176,13 @@ ROUND = [0]
 
 def answer(system, user):
     if "You plan the work of" in system:
-        ROUND[0] += 1
-        return plan(user, ROUND[0])
+        # A report with no verdicts yet is the first round of a new run.
+        ROUND[0] = 1 if "candidates and their verdicts" not in user else ROUND[0] + 1
+        return snake_plan(ROUND[0]) if "Build games:" in user else plan(user, ROUND[0])
     if "You are one Haiku editor" in system:
         return edit(user)
     if "have each proposed a candidate" in system:
-        return review(user)
+        return snake_review(user) if "apples per game" in user else review(user)
     return {"notes": "unknown role"}
 
 

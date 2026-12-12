@@ -1,8 +1,9 @@
 # tiny-net
 
-A 9,674-weight neural network that starts from random weights and gets better while a team of Claude models
-edits its weights by hand, with no gradients. **Opus leads; eight Haiku agents make the edits; measured scores
-decide what stays.** You can watch every assignment, edit and verdict live in the bundled Rust visualizer.
+A 10,275-weight neural network that starts from random weights and learns to play Snake while a team of Claude
+models edits its weights by hand, with no gradients. **Opus leads; eight Haiku agents make the edits; measured
+scores decide what stays.** You can watch every assignment, edit and verdict live in the bundled Rust visualizer,
+with the network's latest game playing beside it.
 
 It is small on purpose: plain Python and numpy for the network, no GPU. It fits an Arch box with an i3 9th gen
 and 4 GB of RAM: the free modes use about 40 MB, and the team uses about 650 MB with its default of two model
@@ -11,53 +12,73 @@ calls at a time.
 How the team behaves, and the exact prompts the models get, are in **[AGENTS.md](AGENTS.md)**, with a worked
 example of one full round.
 
-## The task
+## The task: Snake on a 10x10 grid
 
-The network reads 8x8 handwritten digits (1,797 images, the UCI optical digits set as shipped with scikit-learn,
-saved in `data/digits.npz`) and says which digit 0-9 it is.
+The snake starts 3 long in the middle. Each step the network picks one of three moves: straight, turn left or
+turn right. Eating an apple makes it one longer and a new apple appears; hitting a wall or its own body ends the
+game, and so do 100 steps without an apple or 2,000 steps in all. Every game is seeded, so the same weights always
+play the same game and every score can be checked.
 
-- Shape: 64 pixels -> 96 ReLU -> 32 ReLU -> 10 outputs.
-- Random weights score about 10%, which is chance. A well-trained net scores about 97%.
-- Why this task: it is the smallest real task where "better" is obvious (a percentage), every neuron can be
-  drawn, and each layer means something a model can reason about ("this neuron fires for 3s, not 8s").
+- Shape: 56 inputs -> 96 ReLU -> 48 ReLU -> 3 moves.
+- Inputs: a 7x7 window around the head, turned so the snake faces up (1 = wall or body), four "is the apple
+  ahead / behind / left / right" flags, the apple's distance ahead and to the right, and the snake's length.
+  Input 17 is the cell straight ahead, 23 the cell to the left, 25 the cell to the right.
+- Score: **apples per game**, averaged over a set of games. The judge uses fitness = apples minus half the share
+  of games that end in a crash.
+- Why Snake: "better" is easy to see (more apples), you can watch it play, every input means something a model
+  can reason about ("neuron 0 fires when the cell ahead is blocked"), and a 300-game score takes a fraction of a
+  second on the i3.
 
-The images are split three ways:
+The games are split three ways, by seed:
 
-- **build** (1,000): the only images whose numbers the models see.
-- **select** (400): the judge scores candidates here. Nobody sees these images, only the verdicts.
-- **test** (397): reported after each round, never used to accept anything. This is the honest number.
+- **build** (200 games): the only games whose numbers the models see.
+- **select** (300 games): the judge scores changes here. Nobody sees these games, only the verdicts.
+- **test** (300 games): reported after each round, never used to accept anything. This is the honest number.
+
+The bar is a hand-written player in `tinynet/snake.py` (turn toward the apple, never into a blocked cell): about
+**17 apples a game** on the test games. The question of the experiment is whether Opus, leading eight Haiku
+editors, can take random weights past it.
+
+The older task, reading 8x8 handwritten digits (`data/digits.npz`, 64 -> 96 -> 32 -> 10), still works with
+`--task digits`.
 
 ## How a team round works
 
-1. **Plan:** Opus reads a report of the network (per-digit accuracy, top mistakes, what every neuron fires for,
-   past verdicts) and gives each of the 8 Haiku editors a region (one layer, a neuron range) and a task.
-2. **Edit:** each Haiku editor, alone, proposes one candidate of 1-4 edit ops inside its region.
-3. **Measure:** code drops anything outside its region, then measures every candidate on the build set.
-4. **Review:** Opus sees each claim next to its measured result and picks which candidates go to the judge.
-5. **Judge:** code keeps a candidate only if the select-set score improves.
+1. **Plan:** Opus reads a report of the network (apples, crashes, how often it moves into a blocked cell, what it
+   does in each situation, what every neuron responds to, past verdicts) and gives each of the 8 Haiku editors a
+   region (one layer, a neuron range) and a task. Editors that must build one change together, like a circuit
+   from detectors in layer 1 to the outputs, get the same group label.
+2. **Edit:** each Haiku editor, alone, proposes one candidate of edit ops inside its region.
+3. **Measure:** code drops anything outside its region, then plays every candidate's build games, and every
+   group's candidates together.
+4. **Review:** Opus sees each claim next to its measured result and picks which candidates and groups go to the
+   judge.
+5. **Judge:** code keeps a change only if the select-game score rises, or if it plays every select game exactly
+   as before (kept so later rounds can build on it).
 
 Opus never edits a weight (its replies have no field for edits), editors never see each other's work, and
 every accept or reject rests on a number code measured. AGENTS.md explains each of these rules.
 
-The edit ops are `plant_contrast`, `plant_class`, `prototype`, `wire`, `scale_neuron`, `set_bias` and
-`perturb`, listed with their limits at the top of `tinynet/edits.py`.
+The Snake edit ops are `set_incoming` (set a neuron's incoming weights from up to 12 inputs), `wire`,
+`scale_neuron`, `set_bias` and `perturb`, listed with their limits at the top of `tinynet/edits.py`.
 
 ## The editors
 
 | `--editor` | needs | what it does |
 |---|---|---|
 | `team` | Claude plan or API key | Opus lead + 8 Haiku editors, 10 model calls a round, as above. |
-| `rules` | nothing | A fixed script with the same ops: plant a detector for the biggest mistake, nudge the worst output. The bar the team should beat. |
+| `rules` | nothing | A fixed script: round 1 builds a detector circuit by hand, later rounds nudge the outputs. The bar the team should beat. |
 | `random` | nothing | Random search: 20 small random nudges per round, the judge keeps what helps. |
-| `sgd` | nothing | Ordinary gradient descent, one pass per round. Not gradient-free; it shows the ceiling. |
+| `sgd` | nothing | Gradient descent copying the hand-written player's moves. Not gradient-free; a reference. |
 
-Measured here (30 rounds, seeds 0, 1 and 2, test accuracy, starting from 9-10%):
+Measured here (seed 0, apples per game on the 300 test games, starting from 0.04):
 
-| editor | test accuracy after 30 rounds |
+| editor | apples per game |
 |---|---|
-| random | 36% to 39% |
-| rules | 72% to 84% |
-| sgd | 95% to 97% |
+| random, 30 rounds | 0.10 (it learns to circle without crashing, but never eats) |
+| sgd, 8 rounds | about 17.1 |
+| the hand-written player | 17.07 |
+| rules, 8 rounds | 18.8 |
 | team | not run with real models yet |
 
 ## Quick start: one script
@@ -80,9 +101,10 @@ nano .env               # paste it after CLAUDE_CODE_OAUTH_TOKEN=
   plain `KEY=value` lines. It never runs the file as a script.
 - It stops with a clear message if no key is set, if both a token and an API key are set (the API key would be
   billed), or if `setup` hasn't been run.
-- Any `run.py` option works: `./start.sh --editor team --rounds 3`, or `./start.sh --editor rules` for the free
-  baseline with no key. `NO_VIZ=1 ./start.sh` runs without the viewer.
-- Each run goes to `runs/<editor>-<time>/`. The viewer stays open after the run ends; close its window when you're
+- Any `run.py` option works: `./start.sh --rounds 3` (the team, unless you name another editor),
+  `./start.sh --editor rules` for the free baseline with no key, or `./start.sh --task digits`.
+  `NO_VIZ=1 ./start.sh` runs without the viewer.
+- Each run goes to `runs/<task>-<editor>-<time>/`. The viewer stays open after the run ends; close its window when you're
   done. Ctrl-C stops the run.
 
 The sections below do the same steps by hand.
@@ -92,7 +114,8 @@ The sections below do the same steps by hand.
 ```bash
 sudo pacman -S --needed python python-numpy git
 git clone https://github.com/darshanarul466-svg/surgical-free-editing- tiny-net && cd tiny-net
-python3 run.py --editor rules          # free, a few seconds, no key needed
+python3 run.py --editor rules --rounds 8   # free, a few seconds, no key needed
+python3 watch.py runs/snake-rules-*        # watch it play in the terminal
 ```
 
 For the team, install the Claude Agent SDK into a virtual environment (Arch doesn't allow `pip` into the system
@@ -127,14 +150,15 @@ The token works like a password for your Claude account: keep it out of files yo
 
 ```bash
 python3 run.py --editor random --rounds 30
-python3 run.py --editor rules  --rounds 30
-python3 run.py --editor sgd    --rounds 30
+python3 run.py --editor rules  --rounds 8
+python3 run.py --editor sgd    --rounds 8
+python3 run.py --task digits --editor rules --rounds 30   # the older digits task
 .venv/bin/python run.py --editor team --dry-run        # free: prints the prompts, makes no call
 .venv/bin/python run.py --editor team --rounds 10      # the real thing
 ```
 
 Each run makes a folder under `runs/` with `events.jsonl` (the viewer feed), `summary.json` (per-round
-accuracy, loss and usage), `weights_v0.npz` (the random start) and `weights_latest.npz`.
+scores and usage), `weights_v0.npz` (the random start) and `weights_latest.npz`.
 
 Options for the team:
 
@@ -144,7 +168,17 @@ Options for the team:
 - `--max-usd X`: stop once the usage the SDK reports reaches X dollars at API prices (default 5). On your plan
   nothing is charged per call; this is a brake on how much of your plan's usage one run takes.
 - `--start runs/.../weights_latest.npz`: carry on from saved weights, for example let the team continue where
-  `rules` stopped. `--seed N`: a different random start and data split.
+  `rules` stopped. `--seed N`: a different random start.
+
+### Watch it play in the terminal
+
+```bash
+python3 watch.py runs/<run>                  # the run's latest weights play three test games
+python3 watch.py runs/<run> --games 1 --fps 20  # one game, faster
+python3 watch.py --greedy                    # the hand-written player, for comparison
+```
+
+It draws the board with colours, then prints apples and steps.
 
 ## What a team run uses
 
@@ -168,14 +202,16 @@ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 .venv/bin/python run.py --editor team
 kill %1
 ```
 
-The stand-in plays the lead and the editors with fixed rules (editor 8 deliberately breaks its region, so you
-can see code drop it). Its scores mean nothing about the real models.
+The stand-in plays the lead and the editors with fixed rules: in round 1 five editors build the detector
+circuit as a group, and editor 8 deliberately breaks its region, so you can see code drop it. Its scores mean
+nothing about the real models.
 
 ## Watch it: the Rust visualizer (gfs-viz)
 
 `viz/gfs-viz` is a copy of the visualizer from the frame-gen repo. It draws the network's 4 layers, Opus as the
 lead, the 8 Haiku editors with what each was assigned and whether it was accepted, every edit flowing into the
-neurons it changed, the version history and the select and test scores.
+neurons it changed, the version history and the select and test scores. On Snake, a board under the scores
+replays one select game after every round, so you can see the snake get better.
 
 Build it once (the first build takes a while):
 
@@ -199,12 +235,13 @@ python3 run.py --editor rules --pace 0.2 --out runs/watch
 viz/gfs-viz/target/release/gfs-viz --replay runs/<run>/events.jsonl
 ```
 
-`viz/team-replay.png` shows a stand-in team run in the viewer. The viewer uses about 150 MB of RAM.
+`viz/snake-replay.png` shows a Snake run in the viewer, with the game on the right; `viz/team-replay.png` shows
+a stand-in team run on digits. The viewer uses about 150 MB of RAM.
 
 The feed (`events.jsonl`) uses gfs-viz's event kinds: `probe` (the most active neurons per layer), `assign`
 (each Haiku editor's region and task), `edit` (what each candidate changed, its claim and measured build score),
 `judge` (kept, rejected by the lead, rejected by the judge, or dropped by code, with the reason), `version`,
-`score` and `round`. `lead` events record Opus's plan and review; the viewer ignores them, but they're in the
+`score`, `round` and `game` (one replayed game's board, step by step). `lead` events record Opus's plan and review; the viewer ignores them, but they're in the
 file for reading later.
 
 ## Files
@@ -215,13 +252,17 @@ start.sh               one command: loads .env, opens the viewer, starts the run
 AGENTS.md              the roles, the rules, a worked round, and the prompts the models get
 CLAUDE.md              points Claude Code at AGENTS.md
 run.py                 the round loop, the judge and the command line
+watch.py               watch the network play Snake in the terminal
 tinynet/team.py        the team: Opus plan and review, Haiku editors, region checks (Claude Agent SDK)
-tinynet/net.py         the network, the data split, saving and loading, the SGD reference
+tinynet/snake.py       the game, the network's inputs, the hand-written player, scoring
+tinynet/tasks.py       Snake and digits: data, reports, measuring, judging, the SGD reference
+tinynet/net.py         the network, saving and loading
 tinynet/edits.py       the edit ops, and what changed for the viewer
-tinynet/editors.py     the network report, random search, the rules script
+tinynet/editors.py     random search and the rules scripts
 tinynet/feed.py        the gfs-viz event writer
 tools/standin_server.py  a local stand-in for the API, for testing without a key
 data/digits.npz        the 1,797 digit images
 viz/gfs-viz/           the Rust visualizer
-viz/team-replay.png    a screenshot
+viz/snake-replay.png   screenshots
+viz/team-replay.png
 ```

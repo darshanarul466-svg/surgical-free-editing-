@@ -1,35 +1,47 @@
-"""The edit operations every editor uses (Opus, the scripted rules and random search).
+"""The edit operations every editor uses (the Haiku editors, the scripted rules and random search).
 
 An edit is a JSON object with an "op" and its fields. A candidate is a short list of edits that the judge
 accepts or rejects as a whole. No gradients anywhere: each op is a direct, readable change to weights.
 
-Neuron layers: 0 = 64 pixels, 1 = 96 hidden, 2 = 32 hidden, 3 = 10 outputs (one per digit).
+Neuron layers: 0 = inputs, 1 and 2 = hidden ReLU layers, 3 = outputs. Sizes depend on the task.
 "weights k" means the matrix feeding neuron layer k from layer k-1.
 """
 import numpy as np
 
-from .net import SIZES
-
 MAX_OPS = 6
 
-OPS_DOC = """\
-Edit ops (all fields required unless marked optional). Neuron layers: 0 = 64 input pixels (8x8 image, row-major),
-1 = 96 hidden ReLU, 2 = 32 hidden ReLU, 3 = 10 outputs (logit for digit 0-9). "layer" below is always the
-neuron layer whose incoming weights change (1, 2 or 3).
+COMMON_OPS_DOC = """\
+- set_incoming {layer 1|2|3, neuron, weights, bias (optional, -3 to 3), keep (optional, default false),
+  silence_outgoing (optional, default false)}: set the neuron's incoming weights. weights is an object from
+  neuron number in the layer below (as a string) to a value -3 to 3, at most 12 entries, e.g. {"17": -2.0, "51": 1.5}.
+  Without keep, every incoming weight not listed becomes 0, so the neuron computes exactly what you wrote; with
+  keep, only the listed ones change. silence_outgoing sets the neuron's weights to the layer above to 0, so a new
+  detector changes nothing until someone wires it up.
+- wire {layer 1|2|3, from_neuron, to_neuron, delta -3 to 3}: add delta to one weight, from neuron `from_neuron` in
+  layer-1 to `to_neuron` in `layer`.
+- scale_neuron {layer 1|2|3, neuron, factor 0-2}: multiply a neuron's incoming weights and bias (0 silences it).
+- set_bias {layer 1|2|3, neuron, delta -2 to 2}: add delta to a neuron's bias.
+- perturb {layer 1|2|3, scale 0.01-0.5, seed, neurons (optional list)}: add Gaussian noise (scale times the
+  layer's weight std) to the incoming weights of the listed neurons, or of the whole layer.
+"""
 
+DIGIT_OPS_DOC = """\
 - plant_contrast {layer 1|2, neuron, class_a, class_b, strength 0.1-3}: replace the neuron's incoming weights with
   the direction (mean input of digit a) minus (mean input of digit b), measured on the build set at the layer below,
   scaled to `strength` times the layer's typical incoming-weight norm, and set its bias so it fires for a, not b.
 - plant_class {layer 1|2, neuron, class, strength 0.1-3}: same, with (mean input of digit c) minus (mean of all digits).
 - prototype {class, alpha 0-1}: blend the output logit for digit c toward (mean layer-2 activity for c) minus
   (mean layer-2 activity overall). alpha 1 replaces it, 0.3 nudges it.
-- wire {layer 2|3, from_neuron, to_neuron, delta -3 to 3}: add delta to one weight, from neuron `from_neuron` in
-  layer-1 to `to_neuron` in `layer`. Use it to connect a planted detector to the outputs it should push.
-- scale_neuron {layer 1|2|3, neuron, factor 0-2}: multiply a neuron's incoming weights and bias (0 silences it).
-- set_bias {layer 1|2|3, neuron, delta -2 to 2}: add delta to a neuron's bias.
-- perturb {layer 1|2|3, scale 0.01-0.5, seed, neurons (optional list)}: add Gaussian noise (scale times the
-  layer's weight std) to the incoming weights of the listed neurons, or of the whole layer.
 """
+
+
+def ops_doc(task_name):
+    head = ("Edit ops (all fields required unless marked optional). \"layer\" is always the neuron layer whose "
+            "incoming weights change (1, 2 or 3); layer 0 is the inputs.\n")
+    return head + (DIGIT_OPS_DOC if task_name == "digits" else "") + COMMON_OPS_DOC
+
+
+OPS_DOC = ops_doc("digits")
 
 
 class EditError(ValueError):
@@ -69,9 +81,13 @@ def _plant(net, layer, neuron, direction, strength, x, y, below_a, below_b):
 
 
 def apply_edit(net, e, data):
-    """Apply one edit in place. data = (x_build, y_build). Raises EditError on a bad edit."""
-    x, y = data
+    """Apply one edit in place. data = (x_build, y_build) for digits, None for snake. Raises EditError."""
+    SIZES = net.sizes
     op = e.get("op")
+    if op in ("plant_contrast", "plant_class", "prototype"):
+        if data is None:
+            raise EditError(f"{op} only exists in the digits task")
+        x, y = data
     if op in ("plant_contrast", "plant_class"):
         layer = _int(e, "layer", 1, 2)
         neuron = _int(e, "neuron", 0, SIZES[layer] - 1)
@@ -95,8 +111,30 @@ def apply_edit(net, e, data):
         col = net.W[3][:, c]
         target = d / np.linalg.norm(d) * max(float(np.linalg.norm(col)), 1.0)
         net.W[3][:, c] = (1 - alpha) * col + alpha * target
+    elif op == "set_incoming":
+        layer = _int(e, "layer", 1, 3)
+        n = _int(e, "neuron", 0, SIZES[layer] - 1)
+        ws = e.get("weights")
+        if not isinstance(ws, dict) or not 1 <= len(ws) <= 12:
+            raise EditError("set_incoming: weights must be an object with 1 to 12 entries")
+        col = net.W[layer][:, n].copy() if e.get("keep") else np.zeros(SIZES[layer - 1], np.float32)
+        for k, v in ws.items():
+            try:
+                i = int(k)
+            except (TypeError, ValueError):
+                raise EditError(f"set_incoming: {k!r} is not a neuron number")
+            if not 0 <= i < SIZES[layer - 1]:
+                raise EditError(f"set_incoming: neuron {i} is not in layer {layer - 1} (0-{SIZES[layer - 1] - 1})")
+            if not isinstance(v, (int, float)) or not -3 <= v <= 3:
+                raise EditError(f"set_incoming: weight for {i} must be a number -3 to 3, got {v!r}")
+            col[i] = v
+        net.W[layer][:, n] = col
+        if "bias" in e:
+            net.b[layer][n] = _num(e, "bias", -3, 3)
+        if e.get("silence_outgoing") and layer + 1 in net.W:
+            net.W[layer + 1][n, :] = 0.0
     elif op == "wire":
-        layer = _int(e, "layer", 2, 3)
+        layer = _int(e, "layer", 1, 3)
         f = _int(e, "from_neuron", 0, SIZES[layer - 1] - 1)
         t = _int(e, "to_neuron", 0, SIZES[layer] - 1)
         net.W[layer][f, t] += _num(e, "delta", -3, 3)
@@ -130,9 +168,9 @@ def apply_edit(net, e, data):
         raise EditError(f"unknown op {op!r}")
 
 
-def apply_candidate(net, edits, data):
-    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_OPS:
-        raise EditError(f"a candidate needs 1 to {MAX_OPS} edits")
+def apply_candidate(net, edits, data, max_ops=MAX_OPS):
+    if not isinstance(edits, list) or not 1 <= len(edits) <= max_ops:
+        raise EditError(f"a candidate needs 1 to {max_ops} edits")
     out = net.copy()
     for e in edits:
         if not isinstance(e, dict):

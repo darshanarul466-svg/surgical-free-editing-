@@ -2,11 +2,13 @@
 
 Opus never edits a weight. Each round:
   1. plan    - Opus reads the report and gives each Haiku editor a region (one layer, a neuron range) and a task.
+               Editors given the same group label build one change together (say a circuit across layers).
   2. edit    - each Haiku editor, on its own, proposes one candidate that only touches its region.
                Code drops any edit outside the region before anyone sees it.
-  3. measure - code applies each candidate to a copy and measures it on the build set.
+  3. measure - code applies each candidate to a copy and measures it on the build set, and each group together.
   4. review  - Opus sees every candidate with its measured result and picks which go to the judge, in order.
-  5. judge   - code scores each picked candidate on held-out images and keeps it only if the score improves.
+               It can send several editors as one entry, judged together.
+  5. judge   - code scores each picked entry on held-out data (images or games) and keeps it only if it helps.
 Editors never see each other's output; everything passes through Opus and through measurements made by code.
 
 The prompts live in AGENTS.md (between the "prompt:" markers), so the file you read is the file the models get.
@@ -17,9 +19,7 @@ import json
 import os
 import re
 
-from .edits import OPS_DOC, EditError, apply_candidate
-from .editors import report
-from .net import SIZES
+from .edits import EditError, apply_candidate
 
 LEAD_MODEL = "claude-opus-5-5"
 EDITOR_MODEL = "claude-haiku-5-5"
@@ -43,8 +43,9 @@ PLAN_SCHEMA = {
                     "last_neuron": {"type": "integer"},
                     "task": {"type": "string"},
                     "evidence": {"type": "string"},
+                    "group": {"type": "string"},
                 },
-                "required": ["agent", "layer", "first_neuron", "last_neuron", "task", "evidence"],
+                "required": ["agent", "layer", "first_neuron", "last_neuron", "task", "evidence", "group"],
                 "additionalProperties": False,
             },
         },
@@ -71,8 +72,9 @@ REVIEW_SCHEMA = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"agent": {"type": "integer"}, "reason": {"type": "string"}},
-                "required": ["agent", "reason"],
+                "properties": {"agents": {"type": "array", "items": {"type": "integer"}},
+                               "reason": {"type": "string"}},
+                "required": ["agents", "reason"],
                 "additionalProperties": False,
             },
         },
@@ -91,14 +93,15 @@ REVIEW_SCHEMA = {
 }
 
 
-def load_prompts(path=os.path.join(HERE, "AGENTS.md")):
-    """Read the three prompts from AGENTS.md: <!-- prompt:NAME --> ... <!-- /prompt -->."""
+def load_prompts(task, path=os.path.join(HERE, "AGENTS.md")):
+    """Read the three prompts from AGENTS.md: <!-- prompt:NAME --> ... <!-- /prompt -->, filled in for the task."""
     text = open(path, encoding="utf-8").read()
     found = dict(re.findall(r"<!-- prompt:([a-z-]+) -->\n(.*?)<!-- /prompt -->", text, re.S))
     missing = {"lead-plan", "editor", "lead-review"} - found.keys()
     if missing:
         raise SystemExit(f"AGENTS.md is missing the prompt sections: {', '.join(sorted(missing))}")
-    fill = {"{OPS}": OPS_DOC, "{MAX_EDITS}": str(MAX_EDITS), "{N_EDITORS}": str(N_EDITORS)}
+    fill = {"{OPS}": task.ops, "{MAX_EDITS}": str(MAX_EDITS), "{N_EDITORS}": str(N_EDITORS),
+            "{TASK}": task.prompt_task, "{CLAIM_EXAMPLE}": task.claim_example, "{EDIT_EXAMPLE}": task.edit_example}
     out = {}
     for name, body in found.items():
         for k, v in fill.items():
@@ -109,7 +112,7 @@ def load_prompts(path=os.path.join(HERE, "AGENTS.md")):
 
 # ---------------------------------------------------------------- regions
 
-def region_ok(a):
+def region_ok(a, SIZES):
     """An assignment's region: layer 1-3 and a neuron range inside that layer. Returns an error string or None."""
     L, lo, hi = a.get("layer"), a.get("first_neuron"), a.get("last_neuron")
     if L not in (1, 2, 3):
@@ -119,7 +122,7 @@ def region_ok(a):
     return None
 
 
-def check_assignments(raw):
+def check_assignments(raw, sizes):
     """Keep valid, non-overlapping assignments for agents 1..N. Returns (kept by agent, problems)."""
     kept, problems, taken = {}, [], []
     for a in raw[:N_EDITORS * 2]:
@@ -127,7 +130,7 @@ def check_assignments(raw):
         if not isinstance(ag, int) or not 1 <= ag <= N_EDITORS or ag in kept:
             problems.append(f"assignment for agent {ag!r} ignored (needs a new agent number 1-{N_EDITORS})")
             continue
-        err = region_ok(a)
+        err = region_ok(a, sizes)
         if err:
             problems.append(f"agent {ag}: {err}")
             continue
@@ -137,7 +140,8 @@ def check_assignments(raw):
             continue
         taken.append(span)
         kept[ag] = {k: a[k] for k in ("layer", "first_neuron", "last_neuron")} | {
-            "task": str(a.get("task", ""))[:300], "evidence": str(a.get("evidence", ""))[:300]}
+            "task": str(a.get("task", ""))[:300], "evidence": str(a.get("evidence", ""))[:300],
+            "group": str(a.get("group", "") or "").strip()[:40]}
     return kept, problems
 
 
@@ -181,8 +185,8 @@ def outside_region(edits, a):
 
 
 def region_text(a):
-    what = "outputs (digits)" if a["layer"] == 3 else "neurons"
-    return f"layer {a['layer']} {what} {a['first_neuron']}-{a['last_neuron']}"
+    """Plain region text (tasks have their own, which name the outputs)."""
+    return f"layer {a['layer']} neurons {a['first_neuron']}-{a['last_neuron']}"
 
 
 # ---------------------------------------------------------------- the calls
@@ -245,9 +249,10 @@ async def ask(model, system, prompt, schema, effort, sem):
 class Team:
     name = "team"
 
-    def __init__(self, lead_effort="medium", editor_effort="low", parallel=4, dry_run=False,
+    def __init__(self, task, lead_effort="medium", editor_effort="low", parallel=4, dry_run=False,
                  lead_model=LEAD_MODEL, editor_model=EDITOR_MODEL):
-        self.prompts = load_prompts()
+        self.task = task
+        self.prompts = load_prompts(task)
         self.lead_effort, self.editor_effort = lead_effort, editor_effort
         self.parallel = parallel
         self.dry_run = dry_run
@@ -255,26 +260,28 @@ class Team:
         self.notes = ""
 
     # prompts -----------------------------------------------------------
-    def plan_prompt(self, net, data, history):
-        text = report(net, data, history)
+    def plan_prompt(self, net, history):
+        text = self.task.report(net, history)
         if self.notes:
             text += f"\n\nYour notes from last round: {self.notes}"
         text += f"\n\nAssign regions and tasks to editors 1-{N_EDITORS} for this round."
         return text
 
-    def editor_prompt(self, ag, a, net, data):
-        text = report(net, data, [])  # editors get the network's picture, not other agents' history
-        return (f"{text}\n\nYou are editor {ag}. Your region: {region_text(a)}.\n"
+    def editor_prompt(self, ag, a, picture):
+        # editors get the network's picture, not other agents' history
+        return (f"{picture}\n\nYou are editor {ag}. Your region: {self.task.region_text(a)}.\n"
                 f"Your task from the lead: {a['task']}\nThe lead's evidence: {a['evidence']}\n"
                 f"Propose one candidate of 1 to {MAX_EDITS} edits inside your region.")
 
-    def review_prompt(self, assignments, cands, base):
-        lines = [f"Current network on the build set: accuracy {base[0]:.4f}, cross-entropy {base[1]:.4f}.",
+    def review_prompt(self, assignments, cands, base, groups=None):
+        T = self.task
+        lines = [f"Current network on the build set: {T.describe(base)}.",
                  "Candidates (the 'measured' numbers were computed by code on the build set, not reported by the "
                  "editor):"]
         for ag in sorted(assignments):
             a, c = assignments[ag], cands.get(ag)
-            head = f"\nEditor {ag}, {region_text(a)}. Task: {a['task']}"
+            grp = f" Group: {a['group']}." if a.get("group") else ""
+            head = f"\nEditor {ag}, {T.region_text(a)}.{grp} Task: {a['task']}"
             if c is None:
                 lines.append(head + "\n  no candidate (the editor's call failed)")
             elif c.get("problem"):
@@ -282,51 +289,59 @@ class Team:
             else:
                 m = c["measured"]
                 lines.append(head + f"\n  claim: {c['claim']}\n  edits: {json.dumps(c['edits'])[:600]}\n"
-                             f"  measured on build: accuracy {m[0]:.4f} ({m[0] - base[0]:+.4f}), "
-                             f"cross-entropy {m[1]:.4f} ({m[1] - base[1]:+.4f})")
+                             f"  measured on build: {T.describe(m, base)}")
+        for label, g in (groups or {}).items():
+            who = ", ".join(str(x) for x in g["agents"])
+            if g.get("problem"):
+                lines.append(f"\nGroup {label} (editors {who}) applied together: {g['problem']}")
+            else:
+                lines.append(f"\nGroup {label} (editors {who}) applied together, measured on build: "
+                             f"{T.describe(g['measured'], base)}")
         lines.append("\nPick which candidates go to the judge, in order, and reject the rest.")
         return "\n".join(lines)
 
     # the round ------------------------------------------------------------
-    def run_round(self, net, data, history, on_assign=None):
+    def run_round(self, net, history, on_assign=None):
         """Returns (assignments, candidates by agent, review, cost, problems). Candidates hold 'net' when valid."""
         import anyio
 
         if self.dry_run:
             print("----- lead plan: system -----\n" + self.prompts["lead-plan"])
-            print("----- lead plan: user -----\n" + self.plan_prompt(net, data, history))
+            print("----- lead plan: user -----\n" + self.plan_prompt(net, history))
             print("----- editor: system -----\n" + self.prompts["editor"])
             print("----- lead review: system -----\n" + self.prompts["lead-review"])
             raise SystemExit("dry run: printed the prompts, no call made")
 
         check_credentials()
-        return anyio.run(self._round, net, data, history, on_assign)
+        return anyio.run(self._round, net, history, on_assign)
 
-    async def _round(self, net, data, history, on_assign):
+    async def _round(self, net, history, on_assign):
         import anyio
 
         sem = anyio.Semaphore(self.parallel)
         cost, problems = 0.0, []
 
-        plan, c, err = await ask(self.lead_model, self.prompts["lead-plan"], self.plan_prompt(net, data, history),
+        plan, c, err = await ask(self.lead_model, self.prompts["lead-plan"], self.plan_prompt(net, history),
                                  PLAN_SCHEMA, self.lead_effort, sem)
         cost += c
         if plan is None:
             return {}, {}, None, cost, [f"lead plan failed: {err}"]
         self.notes = str(plan.get("notes", ""))[:1500]
-        assignments, probs = check_assignments(plan.get("assignments") or [])
+        assignments, probs = check_assignments(plan.get("assignments") or [], net.sizes)
         problems += probs
         if on_assign:
             for ag, a in sorted(assignments.items()):
                 on_assign(ag, a)
 
-        base = net.evaluate(*data)[:2]
+        T = self.task
+        base = T.measure(net, "build")
+        picture = T.report(net, [])
         cands = {}
 
         async def one(ag, a):
             nonlocal cost
             out, c, err = await ask(self.editor_model, self.prompts["editor"],
-                                    self.editor_prompt(ag, a, net, data), EDIT_SCHEMA, self.editor_effort, sem)
+                                    self.editor_prompt(ag, a, picture), EDIT_SCHEMA, self.editor_effort, sem)
             cost += c
             if out is None:
                 problems.append(f"editor {ag}: {err}")
@@ -342,21 +357,38 @@ class Team:
                 cands[ag] = {"claim": claim, "edits": edits, "problem": bad}
                 return
             try:
-                new = apply_candidate(net, edits, data)
+                new = apply_candidate(net, edits, T.build_data)
             except EditError as e:
                 cands[ag] = {"claim": claim, "edits": edits, "problem": f"malformed: {e}"}
                 return
-            cands[ag] = {"claim": claim, "edits": edits, "net": new, "measured": new.evaluate(*data)[:2]}
+            cands[ag] = {"claim": claim, "edits": edits, "net": new, "measured": T.measure(new, "build")}
 
         async with anyio.create_task_group() as tg:
             for ag, a in sorted(assignments.items()):
                 tg.start_soon(one, ag, a)
 
         valid = [ag for ag, c in cands.items() if c.get("net") is not None]
-        review = {"notes": "", "send": [], "reject": []}
+        groups = {}
+        for ag in sorted(valid):
+            label = assignments[ag].get("group")
+            if label:
+                groups.setdefault(label, {"agents": []})["agents"].append(ag)
+        for label in list(groups):
+            g = groups[label]
+            if len(g["agents"]) < 2:
+                del groups[label]
+                continue
+            try:
+                combo = net
+                for ag in g["agents"]:
+                    combo = apply_candidate(combo, cands[ag]["edits"], T.build_data)
+                g["measured"] = T.measure(combo, "build")
+            except EditError as e:
+                g["problem"] = f"does not apply together: {e}"
+        review = {"notes": "", "send": [], "reject": [], "groups": groups}
         if valid:
             out, c, err = await ask(self.lead_model, self.prompts["lead-review"],
-                                    self.review_prompt(assignments, cands, base), REVIEW_SCHEMA,
+                                    self.review_prompt(assignments, cands, base, groups), REVIEW_SCHEMA,
                                     self.lead_effort, sem)
             cost += c
             if out is None:
@@ -364,10 +396,13 @@ class Team:
             else:
                 seen = set()
                 for s in out.get("send") or []:
-                    ag = s.get("agent")
-                    if ag in valid and ag not in seen:
-                        seen.add(ag)
-                        review["send"].append({"agent": ag, "reason": str(s.get("reason", ""))[:300]})
+                    ags = s.get("agents")
+                    if not isinstance(ags, list):
+                        continue
+                    ags = [ag for ag in dict.fromkeys(ags) if ag in valid and ag not in seen]
+                    if ags:
+                        seen.update(ags)
+                        review["send"].append({"agents": ags, "reason": str(s.get("reason", ""))[:300]})
                 for s in out.get("reject") or []:
                     ag = s.get("agent")
                     if ag in cands and ag not in seen:
