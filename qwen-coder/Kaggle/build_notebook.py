@@ -4,6 +4,7 @@ import json
 import os
 
 REPO = "https://github.com/darshanarul466-svg/surgical-free-editing-.git"
+BRANCH = "qwen-coder-v2"
 
 
 def md(text):
@@ -30,12 +31,14 @@ through the same tunnel that carries the live view. No Claude token goes into Ka
 
 **Before you press Run all**
 
-1. On the Arch box, start `./arch/stream.sh` and leave it running for the whole run.
-2. Settings: Accelerator **GPU T4 x1** (or P100), Internet **on**.
+1. On the Arch box, switch the repo to this branch (`git fetch && git checkout qwen-coder-v2`), then start
+   `./arch/stream.sh` and leave it running for the whole run. Opus's prompts come from the Arch box's copy of
+   `AGENTS.md`, so both sides need the same branch.
+2. Settings: Accelerator **GPU T4 x2**, Internet **on**. Both cards are used: one model copy on each.
 3. Add-ons > Secrets, attach the two values `stream.sh` printed: `GFS_STREAM_URL` and `GFS_STREAM_KEY`.
    The address changes each time `stream.sh` starts, so update `GFS_STREAM_URL` after a restart.
 
-Everything is also saved in `/kaggle/working/run`.
+Everything is also saved in `/kaggle/working/run-v2` (the first run's `/kaggle/working/run` is left alone).
 """),
     md("## 1. GPU check and install"),
     code("""
@@ -46,10 +49,12 @@ Everything is also saved in `/kaggle/working/run`.
     code(f"""
 import os, subprocess
 REPO_DIR = "/kaggle/working/sfe"
+BRANCH = "{BRANCH}"
 if os.path.isdir(REPO_DIR):
-    subprocess.run(["git", "-C", REPO_DIR, "pull", "--ff-only"], check=True)
+    subprocess.run(["git", "-C", REPO_DIR, "fetch", "--depth", "1", "origin", BRANCH], check=True)
+    subprocess.run(["git", "-C", REPO_DIR, "checkout", "-B", BRANCH, "FETCH_HEAD"], check=True)
 else:
-    subprocess.run(["git", "clone", "--depth", "1", "{REPO}", REPO_DIR], check=True)
+    subprocess.run(["git", "clone", "--depth", "1", "-b", BRANCH, "{REPO}", REPO_DIR], check=True)
 LAB = os.path.join(REPO_DIR, "qwen-coder")
 print(subprocess.run(["git", "-C", REPO_DIR, "log", "-1", "--format=%h %s"], capture_output=True, text=True).stdout)
 """),
@@ -92,16 +97,21 @@ assert ready
     md("""
 ## 5. Run
 
-The first step measures the starting model on HumanEval, held-out MBPP and train MBPP. Then each round: Opus plans
-up to four LoRA candidates, Haikus do their jobs, each candidate is trained and scored here, Opus picks which go to
-the judge, and the judge keeps or rejects them. Progress prints here and streams to the Arch box. If the Arch box
-stops answering, the run waits up to an hour, then stops with everything so far saved.
+First it builds the KodCode training pool (read, checked against every scored problem, and kept only where the
+reference solution passes its tests; a few minutes the first time, then cached). Then it measures the starting model
+on HumanEval, held-out MBPP and train MBPP. Then each round: Opus plans up to four LoRA candidates, Haikus do their
+jobs, the candidates train two at a time (one per GPU) and are scored here, Opus picks which go to the judge, and
+the judge keeps or rejects them. Progress prints here and streams to the Arch box. If the Arch box stops answering,
+the run waits up to an hour, then stops with everything so far saved.
 """),
     code("""
 ROUNDS = 8              # Opus rounds after the starting measurement
-OUT = "/kaggle/working/run"
+KODCODE = 20000         # size of the KodCode training pool (0: MBPP only, as in the first run)
+GEN_BATCH = 128         # answers written at once on each GPU
+OUT = "/kaggle/working/run-v2"   # a new folder, so the first run's results stay as they are
 
-!cd {LAB} && python run.py --rounds {ROUNDS} --out {OUT} --cache /kaggle/working/sets.json
+!cd {LAB} && python run.py --rounds {ROUNDS} --out {OUT} --cache /kaggle/working/sets.json \\
+    --kodcode {KODCODE} --kodcode-cache /kaggle/working/kodcode.json --gen-batch {GEN_BATCH}
 """),
     md("## 6. Results"),
     code("""

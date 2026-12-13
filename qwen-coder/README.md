@@ -9,11 +9,12 @@ streams live to gfs-viz on the Arch box. The setup, the roles, the target and th
 ## Architecture
 
 ```
-Kaggle notebook (GPU): trains and scores only          Arch box: ./arch/stream.sh
+Kaggle notebook (2 x T4): trains and scores only       Arch box: ./arch/stream.sh
  run.py                                                  arch/receiver.py --brain  (127.0.0.1:8787, checks the key)
-  ├─ Qwen2.5-Coder 0.5B + hand-written LoRA hooks          ├─ /events  → runs/live-…/<run>/events.jsonl → gfs-viz
-  ├─ MBPP / HumanEval programs run in a separate,          └─ /ask     → arch/brain.py: Opus plans and reviews,
-  │  timed python                                                        Haikus pick data and read failures,
+  ├─ one Qwen2.5-Coder 0.5B copy per GPU (pool.py),        ├─ /events  → runs/live-…/<run>/events.jsonl → gfs-viz
+  │  hand-written LoRA hooks, candidates side by side      └─ /ask     → arch/brain.py: Opus plans and reviews,
+  ├─ answers tested as each batch lands, in forked                       Haikus pick data and read failures,
+  │  runners with time and memory limits (one per core)
   ├─ judge on 300 MBPP problems nobody sees                              with your Claude sign-in; cost measured here
   │                                                      cloudflared quick tunnel (https://….trycloudflare.com)
   ├─ events ──────── HTTPS POST /events, Bearer key ───▶
@@ -23,7 +24,7 @@ Kaggle notebook (GPU): trains and scores only          Arch box: ./arch/stream.s
 Kaggle makes every connection outward (Internet on), so nothing on the Arch box is open to the internet except
 the tunnel, and the receiver refuses any post without the key. A question to the Arch box carries an id: if the
 connection drops, the notebook asks again and gets the same answer, without a second call to Opus. If events
-can't be sent they wait and go later; every event is also saved on Kaggle in `/kaggle/working/run`. If the Arch
+can't be sent they wait and go later; every event is also saved on Kaggle in the run's folder (`/kaggle/working/run-v2` in the notebook). If the Arch
 box stops answering, the notebook waits up to an hour, then stops with everything so far saved.
 
 Keep `./arch/stream.sh` running for the whole run: the tunnel's address changes when it restarts, and the notebook
@@ -34,12 +35,15 @@ only reads the address when it starts.
 | set | from | size | used for |
 |---|---|---|---|
 | train | MBPP train | 374 | LoRA training; train accuracy and loss |
+| KodCode pool | KodCode-V1 (CC BY-NC 4.0) | 20,000 by default | LoRA training only, when Opus picks it |
 | held-out | MBPP validation + first 110 of MBPP test | 200 | overfitting check; Opus sees these results |
 | judge | MBPP test 110 to 409 | 300 | keep or reject each change; only the code sees it |
 | HumanEval | openai_humaneval | 164 | the score; measured at the start and after a round keeps a change |
 
 No problem is in two sets (the code checks). Scores are pass@1 with greedy decoding: the generated function runs
-against the problem's own tests.
+against the problem's own tests. The KodCode pool is checked against every held-out, judge and HumanEval problem
+(any shared 13-word run drops a task), and a task is kept only if its reference solution passes its tests here.
+Opus can also train a candidate on the kept model's own answers that passed their tests ("self").
 
 ## Run it
 
@@ -61,7 +65,10 @@ Each time:
 LEAD_EFFORT=high HAIKU_EFFORT=low MAX_USD=20 ./arch/stream.sh    # optional: thinking effort and a spending cap
 ```
 
-On Kaggle: upload `Kaggle/qwen_coder_opus_lora.ipynb`, set GPU T4 and Internet on, add the two secrets
+This version is on the branch `qwen-coder-v2`: check it out on the Arch box too (`git fetch && git checkout
+qwen-coder-v2`), because Opus's prompts come from the Arch box's copy of `AGENTS.md`.
+
+On Kaggle: upload `Kaggle/qwen_coder_opus_lora.ipynb`, set GPU T4 x2 and Internet on, add the two secrets
 `GFS_STREAM_URL` and `GFS_STREAM_KEY` that `stream.sh` printed, then Run all. Step 4 of the notebook checks that
 the Arch box answers before the model loads.
 
@@ -77,9 +84,10 @@ and what the notebook is doing right now.
 ## Testing without a GPU
 
 ```
-python3 tests/test_parts.py                 # sets, code runner, limits, fit verdict, cost ledger, stream,
-                                            # and the notebook's questions to the Arch box (fake team)
-python3 tests/test_hf_tiny.py               # LoRA training, apply and restore on a tiny random Qwen2 (needs torch)
+python3 tests/test_parts.py                 # sets, code runner and its limits, KodCode shaping and checks, spec
+                                            # limits, fit verdict, cost ledger, stream, the Arch box questions
+python3 tests/test_hf_tiny.py               # LoRA training, apply and restore, and a pool of two workers on a
+                                            # tiny random Qwen2 on the CPU (needs torch)
 python3 tools/standin_server.py 8765 &      # a scripted stand-in for the Claude API
 GFS_STREAM_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))'); export GFS_STREAM_KEY
 ANTHROPIC_BASE_URL=http://127.0.0.1:8765 ANTHROPIC_API_KEY=standin \

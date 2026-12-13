@@ -3,17 +3,17 @@ candidate that breaks one; it never changes a value to make it fit. No Haiku rep
 """
 N_LAYERS = 24  # Qwen2.5-Coder-0.5B has 24 decoder layers
 MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
-DATA_CHOICES = ("all", "failed", "haiku")
+DATA_CHOICES = ("all", "failed", "haiku", "kodcode", "kodcode+mbpp", "self")
 MAX_CANDIDATES = 4
 
 BOUNDS = {
-    "rank": (1, 64),
-    "alpha": (1.0, 256.0),
+    "rank": (1, 128),
+    "alpha": (1.0, 512.0),
     "dropout": (0.0, 0.3),
-    "lr": (1e-6, 1e-3),
-    "steps": (10, 400),
-    "batch_size": (1, 16),
-    "warmup_steps": (0, 100),
+    "lr": (1e-6, 2e-3),
+    "steps": (10, 3000),
+    "batch_size": (1, 64),
+    "warmup_steps": (0, 300),
     "weight_decay": (0.0, 0.1),
 }
 INTS = {"rank", "steps", "batch_size", "warmup_steps"}
@@ -48,8 +48,17 @@ def bounds_text():
              f"- modules: any of {', '.join(MODULES)}"]
     for k, (lo, hi) in BOUNDS.items():
         lines.append(f"- {k}: {lo} to {hi}")
-    lines.append("- data: \"all\" (all 374 MBPP train problems), \"failed\" (the train problems the kept model fails "
-                 "now), or \"haiku\" (a Haiku picks train problems by your data_criterion)")
+    lines.append("- data: one of\n"
+                 "  - \"all\": all 374 MBPP train problems\n"
+                 "  - \"failed\": the MBPP train problems the kept model fails now\n"
+                 "  - \"haiku\": MBPP train problems a Haiku picks by your data_criterion\n"
+                 "  - \"kodcode\": the KodCode pool (verified Python tasks, checked against every scored problem; "
+                 "the report gives its size)\n"
+                 "  - \"kodcode+mbpp\": the KodCode pool and the 374 MBPP train problems together\n"
+                 "  - \"self\": the kept model's own answers that passed their tests, sampled this round on the MBPP "
+                 "train problems and a slice of the KodCode pool")
+    lines.append("- a candidate trains on steps x batch_size examples drawn from its data; a pool larger than that "
+                 "is sampled down first")
     return "\n".join(lines)
 
 

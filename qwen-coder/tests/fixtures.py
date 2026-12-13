@@ -1,5 +1,5 @@
 """Small offline problem sets in the real MBPP and HumanEval formats, for tests with no download."""
-from coderlab.data import Problem, humaneval_problem, mbpp_problem
+from coderlab.data import HUMANEVAL_STOPS, MBPP_STOPS, Problem, humaneval_problem, mbpp_problem
 
 REAL_MBPP = [
     {"task_id": 602, "text": "Write a python function to find the first repeated character in a given string.",
@@ -50,3 +50,19 @@ def small_sets():
         "judge": synthetic(3000, 40),
         "humaneval": [humaneval_problem(r) for r in REAL_HUMANEVAL] + synthetic(3, 19, "humaneval"),
     }
+
+
+def small_pool(n=60):
+    """A stand-in for the KodCode pool: synthetic problems in both prompt shapes, never in a scored set."""
+    out = []
+    for i in range(n):
+        k = i % 9 + 2
+        if i % 2:
+            out.append(Problem(pid=f"kodcode/s{i}", prompt=f'def mul_{i}(x):\n    """\n    Multiply x by {k}.\n    """\n',
+                               tests=f"assert mul_{i}(3) == {3 * k}\n", stops=HUMANEVAL_STOPS,
+                               reference=f"    return x * {k}\n", text=f"Multiply x by {k}."))
+        else:
+            out.append(Problem(pid=f"kodcode/s{i}", prompt=f'"""\nWrite a function sub_{i} that subtracts {k}.\n"""\n',
+                               tests=f"assert sub_{i}(10) == {10 - k}\n", stops=MBPP_STOPS,
+                               reference=f"def sub_{i}(x):\n    return x - {k}\n", text=f"subtract {k}"))
+    return out

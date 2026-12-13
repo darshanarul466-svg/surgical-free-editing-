@@ -33,6 +33,51 @@ def tiny():
     return HFBackend.from_objects(Qwen2ForCausalLM(cfg), tok, "tiny-random-qwen2"), sets
 
 
+def tiny_backend(device="cpu"):
+    """The builder a GPUPool worker calls in the pool test (on the CPU here)."""
+    torch.set_num_threads(1)
+    return tiny()[0]
+
+
+def pool_check(sets):
+    """Two workers, each with its own copy: generation is split and streamed back in order, candidates train side
+    by side, and a change is added to (and taken back from) both copies."""
+    from coderlab.pool import GPUPool
+    single = tiny_backend()
+    probs = sets["train"][:8] + sets["humaneval"][:4]
+    want = single.generate(probs)
+    pool = GPUPool("test_hf_tiny:tiny_backend", [{"device": "cpu"}, {"device": "cpu"}])
+    try:
+        seen = []
+        got = pool.generate(probs, on_chunk=lambda idx, texts: seen.extend(idx))
+        assert got == want and sorted(seen) == list(range(len(probs))), "split generation differs from one copy"
+        assert abs(pool.loss(probs) - single.loss(probs)) < 1e-4
+        samples = pool.generate(probs[:3], n=4, temperature=0.9)
+        assert len(samples) == 12
+        cand, err = spec.check({"name": "p", "why": "", "evidence": "", "layers": list(range(24)),
+                                "modules": list(spec.MODULES), "rank": 4, "alpha": 8, "dropout": 0.0, "lr": 1e-3,
+                                "steps": 10, "batch_size": 4, "warmup_steps": 1, "weight_decay": 0.0, "data": "all",
+                                "data_criterion": ""})
+        jobs = [{"n": n, "cand": cand, "data": sets["train"][:10], "seed": n, "eval": {"heldout": probs[:4]},
+                 "loss": {"heldout": probs[:4]}} for n in (1, 2, 3)]
+        done = []
+        res = pool.candidates(jobs, on_result=lambda j, r: done.append(j["n"]))
+        assert [r["n"] for r in res] == [1, 2, 3] and sorted(done) == [1, 2, 3]
+        a, bb, scale = res[0]["deltas"][(0, "q_proj")]
+        assert a.shape[0] == 4 and bb.shape[1] == 4, "the change should travel as rank-4 factors"
+        l0 = pool.loss(probs)
+        tok = pool.apply(res[0]["deltas"])
+        l1 = pool.loss(probs)
+        moved = pool.shift_from_start()
+        assert moved and abs(l1 - l0) > 1e-6
+        pool.restore(tok)
+        assert abs(pool.loss(probs) - l0) < 1e-5 and not pool.shift_from_start()
+        print(f"pool of 2 ok: split generation matches one copy, 3 candidates side by side, apply and restore on "
+              f"both copies (loss {l0:.4f} -> {l1:.4f} -> back)")
+    finally:
+        pool.close()
+
+
 def main():
     b, sets = tiny()
     assert b.n_layers == 24 and len(b.linears) == 24 * 7
@@ -69,6 +114,10 @@ def main():
     b.restore(saved)
     assert abs(b.loss(sets["train"][:10]) - l0) < 1e-5 and not b.shift_from_start(), "restore was not exact"
     print("apply, restore and weight shifts ok:", {f"{k[0]}.{k[1]}": round(v, 5) for k, v in list(sh.items())[:3]})
+    chunks = []
+    many = b.generate(sets["train"][:3] + sets["humaneval"][:2], on_chunk=lambda idx, t: chunks.append(len(idx)))
+    assert len(many) == 5 and sum(chunks) == 5 and len(chunks) >= 2, "MBPP and HumanEval must not share a batch"
+    pool_check(sets)
 
 
 if __name__ == "__main__":

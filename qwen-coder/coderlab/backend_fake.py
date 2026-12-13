@@ -49,18 +49,22 @@ class FakeBackend:
     def _set_of(self, p):
         return getattr(p, "_set", None) or ("humaneval" if p.pid.startswith("HumanEval") else "heldout")
 
-    def generate(self, problems, on_batch=None):
+    def generate(self, problems, on_chunk=None, n=1, temperature=0.0):
         out = []
         for p in problems:
-            s = self._set_of(p)
-            k = self.skill[s] + (self.active.gain if self.active else 0.0)
-            if s == "train":
-                k += self.memorized + (self.active.overfit if self.active else 0.0)
-            ok = (_h(self.seed, p.pid) % 1000) / 1000 < k
-            out.append(p.reference if ok else "    return None  # stand-in wrong answer\n")
-        if on_batch:
-            on_batch(len(problems), len(problems))
+            for k in range(n):
+                s = self._set_of(p)
+                sk = self.skill[s] + (self.active.gain if self.active else 0.0)
+                if s == "train":
+                    sk += self.memorized + (self.active.overfit if self.active else 0.0)
+                ok = (_h(self.seed, p.pid, k if temperature > 0 else 0) % 1000) / 1000 < sk
+                out.append(p.reference if ok else "    return None  # stand-in wrong answer\n")
+        if on_chunk:
+            on_chunk(list(range(len(out))), out)
         return out
+
+    def loss_parts(self, problems):
+        return self.loss(problems) * len(problems), len(problems)
 
     def loss(self, problems):
         s = self._set_of(problems[0]) if problems else "heldout"
@@ -102,7 +106,23 @@ class FakeBackend:
     def shift_from_start(self):
         return dict(self.moved)
 
+    def forget(self, saved):
+        pass
+
+    def candidates(self, jobs, on_event=None, on_result=None):
+        from .jobs import run_candidate
+        out = []
+        for j in jobs:
+            r = run_candidate(self, j, lambda text: on_event and on_event(j["n"], text))
+            if on_result:
+                on_result(j, r)
+            out.append(r)
+        return out
+
     def save(self, path):
+        pass
+
+    def close(self):
         pass
 
 

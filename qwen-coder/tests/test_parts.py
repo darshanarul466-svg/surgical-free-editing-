@@ -59,7 +59,7 @@ GOOD = {"name": "a", "why": "w", "evidence": "e", "layers": [3, 1, 2], "modules"
 def test_spec_limits_drop_not_clip():
     c, err = spec.check(GOOD)
     assert err is None and c["layers"] == [1, 2, 3] and c["modules"] == ["q_proj", "v_proj"]
-    for bad in ({"lr": 0.01}, {"rank": 128}, {"layers": [24]}, {"layers": []}, {"modules": ["lm_head"]},
+    for bad in ({"lr": 0.01}, {"rank": 256}, {"steps": 5000}, {"layers": [24]}, {"layers": []}, {"modules": ["lm_head"]},
                 {"steps": 10.5}, {"data": "heldout"}, {"data": "haiku", "data_criterion": ""}, {"batch_size": True}):
         c, err = spec.check({**GOOD, **bad})
         assert c is None and err, bad
@@ -88,7 +88,7 @@ def test_prompts_fill():
     assert set(p) == set(team.PROMPTS)
     for body in p.values():
         assert "{MODEL}" not in body and "{BOUNDS}" not in body and "{N_HAIKU}" not in body
-    assert "10 points above" in p["lead-plan"] and "rank: 1 to 64" in p["lead-plan"]
+    assert "10 points above" in p["lead-plan"] and "rank: 1 to 128" in p["lead-plan"]
     agents = open(os.path.join(ROOT, "AGENTS.md")).read().lower()
     for word in ("expect", "likely gain", "2 to 5", "should reach"):
         assert word not in agents, f"AGENTS.md should hold no gain estimate ({word})"
@@ -219,6 +219,51 @@ def test_arch_brain_round_trip():
         finally:
             srv.shutdown()
 
+
+
+def test_tester_limits_and_speed():
+    import time
+    t = execute.Tester(workers=4, timeout=2)
+    try:
+        cases = {"assert 1 == 1": "passed", "assert 1 == 2": "assertion", "def (:": "syntax", "foo()": "name",
+                 "len(1)": "type", "while True: pass": "timeout", "import time; time.sleep(30)": "timeout",
+                 "import sys; sys.exit(0)": "passed", "x = bytearray(10 ** 11)": "runtime", "input()": "runtime"}
+        got = {k: t.submit(k).result()[0] for k in cases}
+        assert got == cases, got
+        t0 = time.time()
+        fs = [t.submit("def f(x):\n    return x + 1\nassert f(1) == 2") for _ in range(300)]
+        assert all(f.result()[0] == "passed" for f in fs)
+        assert time.time() - t0 < 10, "300 tiny programs took too long"
+    finally:
+        t.close()
+
+
+def test_kodcode_shapes_and_decontamination():
+    from coderlab.data import decontaminate, kodcode_problem
+    row = {"question_id": "Leetcode_1_I", "subset": "Leetcode", "question": "Return the largest product of two items.",
+           "solution": 'import math\ndef best(nums):\n    """old doc"""\n    nums.sort()\n    return nums[-1] * nums[-2]',
+           "test": "from solution import best\n\ndef test_a():\n    assert best([1, 5, 3]) == 15\n",
+           "test_info": [{"function_name": "best"}]}
+    p = kodcode_problem(row)
+    assert p.prompt.startswith("import math\ndef best(nums):\n    \"\"\"") and "old doc" not in p.prompt + p.reference
+    assert p.reference.startswith("    nums.sort()")
+    assert execute.run_all([p], [p.reference])[0]["kind"] == "passed"
+    assert execute.run_all([p], ["    return 0\n"])[0]["kind"] == "assertion"
+    two = kodcode_problem({**row, "solution": "def helper(x):\n    return x\n\ndef best(nums):\n    return 15"})
+    assert two.prompt.startswith('"""') and execute.run_all([two], [two.reference])[0]["kind"] == "passed"
+    assert kodcode_problem({**row, "subset": "Docs"}) is None
+    sets = small_sets()
+    he = sets["humaneval"][0]
+    copy = kodcode_problem({**row, "question": he.prompt.split('"""')[1]})
+    kept, dropped = decontaminate([p, copy], sets)
+    assert dropped == 1 and kept == [p]
+
+
+def test_new_data_choices():
+    for d in ("kodcode", "kodcode+mbpp", "self"):
+        c, err = spec.check({**GOOD, "data": d, "lr": 1e-3, "steps": 2000, "batch_size": 32, "rank": 64})
+        assert err is None and c["data"] == d
+    assert "KodCode" in spec.bounds_text()
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

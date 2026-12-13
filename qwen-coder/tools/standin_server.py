@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """A local stand-in for the Claude API, to test the plumbing with no key and no cost. It is not a model.
 
-It plays Opus and the Haikus with fixed, scripted rules: Opus proposes three candidates a round (one of them with
-a learning rate outside the limit, so you can see code drop it), the data Haiku picks problems whose text says
+It plays Opus and the Haikus with fixed, scripted rules: Opus proposes four candidates a round (KodCode data on
+every module, Haiku-picked data, the model's own passing answers, and one with a learning rate outside the limit,
+so you can see code drop it), the data Haiku picks problems whose text says
 "string", the report Haiku names a pattern, and Opus sends every candidate whose held-out score went up.
 
   python3 tools/standin_server.py 8765 &
   ANTHROPIC_BASE_URL=http://127.0.0.1:8765 ANTHROPIC_API_KEY=standin-no-real-key \\
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 python3 tools/run_local.py --rounds 2
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 python3 arch/receiver.py --brain --port 8792 &
+  GFS_STREAM_URL=http://127.0.0.1:8792 GFS_STREAM_KEY=... python3 run.py --standin --rounds 2
 
 Every reply is canned, so a run against it says nothing about how the real models would do.
 """
@@ -35,9 +37,11 @@ def plan(user):
     ROUND[0] = 1 if "No candidates yet" in user else ROUND[0] + 1
     r = ROUND[0]
     return {"notes": f"stand-in lead, round {r}", "candidates": [
-        cand(f"attention r{r}", list(range(0, 24, 2)), ["q_proj", "v_proj"], 8, 2e-4, 60 + 20 * r, "all"),
+        cand(f"kodcode all modules r{r}", list(range(24)), ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
+                                                             "up_proj", "down_proj"], 32, 3e-4, 60 + 20 * r, "kodcode"),
         cand(f"late mlp strings r{r}", list(range(16, 24)), ["gate_proj", "up_proj", "down_proj"], 16, 1e-4, 80,
              "haiku", "problems whose task mentions a string"),
+        cand(f"own answers r{r}", list(range(24)), ["gate_proj", "up_proj", "down_proj"], 16, 2e-4, 40, "self"),
         cand(f"too hot r{r}", [5], ["o_proj"], 4, 0.01, 50, "failed"),
     ]}
 

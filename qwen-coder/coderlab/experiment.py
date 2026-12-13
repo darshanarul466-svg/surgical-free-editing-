@@ -17,6 +17,10 @@ MIN_EXAMPLES = 20       # a candidate needs at least this many training problems
 MIN_GAIN = 2            # the judge keeps a change only if it solves at least this many more judge problems
 TARGET_POINTS = 10      # Opus's target: this many HumanEval points above the measured start
 SHOW_FAILURES = 12      # failing outputs shown to a report Haiku
+SELF_SAMPLES = 8        # "self" data: answers sampled per problem from the kept model
+SELF_TEMP = 0.8         # ... at this temperature
+SELF_KODCODE = 400      # ... on the MBPP train problems and this many KodCode problems
+SELF_PER_PROBLEM = 2    # ... keeping at most this many different passing answers per problem
 
 
 def fit_verdict(m, base):
@@ -45,8 +49,11 @@ def tag(sets):
 
 class Experiment:
     def __init__(self, backend, sets, feed, team, out_dir, rounds=8, max_candidates=spec.MAX_CANDIDATES,
-                 log=print, seed=0, save_model=False):
+                 log=print, seed=0, save_model=False, pool=None, tester=None):
         self.b, self.sets, self.feed, self.team = backend, tag(sets), feed, team
+        self.pool = pool or []
+        self.tester = tester or execute.Tester()
+        self.timing = {}
         self.out_dir, self.rounds, self.log, self.seed = out_dir, rounds, log, seed
         self.max_candidates = min(max_candidates, spec.MAX_CANDIDATES)
         self.save_model = save_model
@@ -61,36 +68,89 @@ class Experiment:
         self.feed.emit("status", text=text)
         self.log(text)
 
+    def score_many(self, named):
+        """Scores several sets in one pass over the GPU(s): named is a list of (name, problems). Tests start on
+        each batch as soon as it is written. Returns {name: (pass rate, results)}."""
+        t0 = time.time()
+        flat = [p for _, ps in named for p in ps]
+        futs = [None] * len(flat)
+        done = [0]
+
+        def on_chunk(idx, texts):
+            for i, t in zip(idx, texts):
+                futs[i] = self.tester.submit(execute.program_for(flat[i], t))
+            done[0] += len(idx)
+            self.feed.emit("status", text=f"scoring {', '.join(n for n, _ in named)}: {done[0]}/{len(flat)}")
+        comps = self.b.generate(flat, on_chunk=on_chunk)
+        gen_secs = time.time() - t0
+        for i, f in enumerate(futs):
+            if f is None:  # a backend that returned without calling on_chunk for some answers
+                futs[i] = self.tester.submit(execute.program_for(flat[i], comps[i]))
+        res = execute.collect(flat, comps, futs)
+        out, i = {}, 0
+        for name, ps in named:
+            r = res[i:i + len(ps)]
+            i += len(ps)
+            out[name] = (execute.pass_rate(r), r)
+            self.log(f"  {name}: {out[name][0]:.1f}% of {len(ps)}")
+        self.timing["score"] = (f"{len(flat)} answers written in {gen_secs:.0f} s, all tested by "
+                                f"{time.time() - t0:.0f} s")
+        self.log(f"  ({self.timing['score']})")
+        return out
+
     def score(self, name, problems=None):
         problems = problems if problems is not None else self.sets[name]
-        t0 = time.time()
-        comps = self.b.generate(problems, on_batch=lambda d, n: self.feed.emit("status",
-                                                                               text=f"scoring {name}: {d}/{n}"))
-        res = execute.run_all(problems, comps)
-        acc = execute.pass_rate(res)
-        self.log(f"  {name}: {acc:.1f}% of {len(problems)} ({time.time() - t0:.0f} s)")
-        return acc, res
+        return self.score_many([(name, problems)])[name]
 
     def measure_kept(self, humaneval=True):
         """Everything about the kept model: train (all 374), held-out, losses, and HumanEval."""
+        named = [("train", self.sets["train"]), ("heldout", self.sets["heldout"])]
+        if humaneval:
+            named.append(("humaneval", self.sets["humaneval"]))
+        got = self.score_many(named)
         m = {}
-        m["train_acc"], m["train_results"] = self.score("train")
+        m["train_acc"], m["train_results"] = got["train"]
         m["train_sample_acc"] = execute.pass_rate([r for r in m["train_results"] if r["pid"] in self.sample_ids])
-        m["heldout_acc"], m["heldout_results"] = self.score("heldout")
+        m["heldout_acc"], m["heldout_results"] = got["heldout"]
         m["train_loss"] = self.b.loss(self.sets["train"])
         m["train_sample_loss"] = self.b.loss(self.train_sample)
         m["heldout_loss"] = self.b.loss(self.sets["heldout"])
         if humaneval:
-            m["humaneval"], m["humaneval_results"] = self.score("humaneval")
+            m["humaneval"], m["humaneval_results"] = got["humaneval"]
         return m
 
-    def measure_candidate(self):
-        m = {}
-        m["train_acc"], m["train_results"] = self.score("train sample", self.train_sample)
-        m["heldout_acc"], m["heldout_results"] = self.score("heldout")
-        m["train_loss"] = self.b.loss(self.train_sample)
-        m["heldout_loss"] = self.b.loss(self.sets["heldout"])
-        return m
+    def self_data(self, rnd):
+        """The kept model's own answers that pass their tests: SELF_SAMPLES answers per problem at SELF_TEMP on
+        the MBPP train problems and SELF_KODCODE KodCode problems, at most SELF_PER_PROBLEM different ones each."""
+        from .data import Problem
+        rng = random.Random(self.seed + rnd)
+        probs = list(self.sets["train"]) + rng.sample(self.pool, min(SELF_KODCODE, len(self.pool)))
+        self.status(f"round {rnd}: sampling {SELF_SAMPLES} answers each for {len(probs)} problems (\"self\" data)")
+        t0 = time.time()
+        futs = [None] * (len(probs) * SELF_SAMPLES)
+
+        def on_chunk(idx, texts):
+            for j, t in zip(idx, texts):
+                futs[j] = self.tester.submit(execute.program_for(probs[j // SELF_SAMPLES], t))
+        comps = self.b.generate(probs, on_chunk=on_chunk, n=SELF_SAMPLES, temperature=SELF_TEMP)
+        for j, f in enumerate(futs):
+            if f is None:
+                futs[j] = self.tester.submit(execute.program_for(probs[j // SELF_SAMPLES], comps[j]))
+        out, solved = [], 0
+        for i, p in enumerate(probs):
+            keep = []
+            for k in range(SELF_SAMPLES):
+                c = comps[i * SELF_SAMPLES + k]
+                if futs[i * SELF_SAMPLES + k].result()[0] == "passed" and c.strip() and c not in keep:
+                    keep.append(c)
+            solved += bool(keep)
+            for k, c in enumerate(keep[:SELF_PER_PROBLEM]):
+                out.append(Problem(pid=f"{p.pid}#self{k}", prompt=p.prompt, tests=p.tests, stops=p.stops,
+                                   reference=c.rstrip() + "\n", text=p.text))
+        note = (f"{len(out)} passing answers of its own on {solved} of {len(probs)} problems "
+                f"({SELF_SAMPLES} tries each at temperature {SELF_TEMP}, {time.time() - t0:.0f} s)")
+        self.log("  self data: " + note)
+        return out, note
 
     # ---------------------------------------------------------------- viewer helpers
     def probe(self):
@@ -165,6 +225,17 @@ class Experiment:
             "Largest weight shifts of the kept model from the start, |W - W0| / |W0|: " +
             (", ".join(f"layer {L} {m} {v:.5f}" for (L, m), v in moved) if moved else "none yet"),
             "",
+            "Training data you can choose (code checked the KodCode pool against every held-out, judge and HumanEval "
+            "problem and dropped any that shared a 13-word run with one):",
+            "- MBPP train: 374 problems",
+            f"- KodCode pool: {len(self.pool)} verified problems" + ("" if self.pool else " (none loaded in this run)"),
+            f"- self: the kept model's own passing answers, sampled at the start of the round on the 374 MBPP train "
+            f"problems and {min(SELF_KODCODE, len(self.pool))} KodCode problems",
+            "",
+            (f"Hardware: {self.b.size} GPUs; candidates train side by side, one per GPU, so {self.b.size} "
+             f"candidates take about as long as one. " if getattr(self.b, "size", 1) > 1 else
+             "Hardware: one device; candidates train one after another. ") + "Timing so far: " + ("; ".join(f"{k}: {v}" for k, v in self.timing.items()) or "none yet") + ".",
+            "",
             f"Spend so far (SDK estimate): ${self.team.ledger.total():.2f}.",
             "",
             "Every candidate so far and the judge's verdict:" if self.history else "No candidates yet: this is round 1.",
@@ -222,15 +293,27 @@ class Experiment:
             picks = anyio.run(self.team.haikus, rnd, jobs)
 
         train_ids = {p.num: p for p in self.sets["train"]}
-        results = []
+        results, gpu_jobs = [], []
+        self_pool = None
         for i, c in enumerate(cands, 1):
             r = {"n": i, "cand": c, "problem": None}
             results.append(r)
             if c["data"] == "all":
-                data, r["data_note"] = list(self.sets["train"]), "all 374 train problems"
+                data, r["data_note"] = list(self.sets["train"]), "all 374 MBPP train problems"
             elif c["data"] == "failed":
                 data = [p for p in self.sets["train"] if marks.get(p.pid) == "fail"]
-                r["data_note"] = f"the {len(data)} train problems the kept model fails"
+                r["data_note"] = f"the {len(data)} MBPP train problems the kept model fails"
+            elif c["data"] in ("kodcode", "kodcode+mbpp"):
+                if not self.pool:
+                    r["problem"] = "there is no KodCode pool in this run"
+                    continue
+                data = list(self.pool) + (list(self.sets["train"]) if c["data"] == "kodcode+mbpp" else [])
+                r["data_note"] = (f"the KodCode pool ({len(self.pool)})"
+                                  + (" and the 374 MBPP train problems" if c["data"] == "kodcode+mbpp" else ""))
+            elif c["data"] == "self":
+                if self_pool is None:
+                    self_pool = self.self_data(rnd)
+                data, r["data_note"] = list(self_pool[0]), self_pool[1]
             else:
                 out, err = picks.get(2 * i - 1, (None, "no reply"))
                 self.feed.emit("submit", editor=f"haiku-{2 * i - 1}")
@@ -246,25 +329,53 @@ class Experiment:
             if len(data) < MIN_EXAMPLES:
                 r["problem"] = f"only {len(data)} training problems; at least {MIN_EXAMPLES} are needed"
                 continue
-            self.status(f"round {rnd}: training candidate {i} \"{c['name']}\" ({spec.summary(c)})")
+            need = c["steps"] * c["batch_size"]
+            if len(data) > need:
+                data = random.Random(self.seed + 1000 * rnd + i).sample(data, need)
+                r["data_note"] += f"; {need} of them drawn (steps x batch)"
+            gpu_jobs.append({"n": i, "cand": c, "data": data, "seed": self.seed + 1000 * rnd + i,
+                             "eval": {"train sample": self.train_sample, "heldout": self.sets["heldout"]},
+                             "loss": {"train sample": self.train_sample, "heldout": self.sets["heldout"]}})
+
+        # train and score the candidates, side by side when there are two GPUs; tests run on the CPU as each
+        # candidate's answers come back, while the GPUs go on to the next candidate
+        tests = {}
+
+        def on_result(job, res):
+            ps = self.train_sample + self.sets["heldout"]
+            cs = res["completions"]["train sample"] + res["completions"]["heldout"]
+            tests[job["n"]] = (ps, cs, [self.tester.submit(execute.program_for(p, c)) for p, c in zip(ps, cs)])
+
+        if gpu_jobs:
+            self.status(f"round {rnd}: training {len(gpu_jobs)} candidate(s)"
+                        + (f" on {self.b.size} GPUs side by side" if getattr(self.b, "size", 1) > 1 else ""))
             t0 = time.time()
-            lora, losses = self.b.train(
-                c, data, seed=self.seed + 1000 * rnd + i,
-                on_step=lambda s, n, l, i=i: self.feed.emit("status", text=f"round {rnd} candidate {i}: step {s}/{n}, "
-                                                                         f"train loss {l:.4f}"))
-            r["train_secs"] = round(time.time() - t0)
+            outs = self.b.candidates(gpu_jobs, on_event=lambda n, text: self.feed.emit(
+                "status", text=f"round {rnd} {text}"), on_result=on_result)
+            self.timing["candidates"] = f"{len(gpu_jobs)} candidate(s) trained and scored in {time.time() - t0:.0f} s"
+        else:
+            outs = []
+        for job, out in zip(gpu_jobs, outs):
+            r = results[job["n"] - 1]
+            c = r["cand"]
+            ps, cs, futs = tests[job["n"]]
+            res = execute.collect(ps, cs, futs)
+            n_tr = len(self.train_sample)
+            losses = out["losses"]
+            r["train_secs"], r["gen_secs"] = out["train_secs"], out["gen_secs"]
             r["loss_first"], r["loss_last"] = (round(sum(losses[:10]) / len(losses[:10]), 4),
                                                round(sum(losses[-10:]) / len(losses[-10:]), 4))
-            self.status(f"round {rnd}: scoring candidate {i}")
-            r["m"] = self.measure_candidate()
-            r["deltas"] = lora.deltas()
-            lora.detach()
-            r["shift"] = self.b.shift(r["deltas"])
+            r["m"] = {"train_acc": execute.pass_rate(res[:n_tr]), "train_results": res[:n_tr],
+                      "heldout_acc": execute.pass_rate(res[n_tr:]), "heldout_results": res[n_tr:],
+                      "train_loss": out["loss"]["train sample"], "heldout_loss": out["loss"]["heldout"]}
+            r["deltas"], r["shift"] = out["deltas"], out["shift"]
             r["verdict"], r["fit_why"] = fit_verdict(r["m"], {**self.base, "train_acc": self.base["train_sample_acc"],
                                                                 "train_loss": self.base["train_sample_loss"]})
-            self.feed.emit("edit", candidate=f"r{rnd}c{i}", editor="opus", control=False,
+            self.log(f"  candidate {r['n']} {c['name']}: train sample {r['m']['train_acc']:.1f}%, held-out "
+                     f"{r['m']['heldout_acc']:.1f}% ({r['train_secs']} s training, {c['steps']} steps)")
+            self.feed.emit("edit", candidate=f"r{rnd}c{r['n']}", editor="opus", control=False,
                            tensors=self.tensors(r["shift"]), claim=c["why"][:300])
-            self.feed.emit("candidate", round=rnd, n=i, name=c["name"], spec=spec.summary(c),
+            self.feed.emit("candidate", round=rnd, n=r["n"], name=c["name"], spec=spec.summary(c),
                            train_acc=round(r["m"]["train_acc"], 2), heldout_acc=round(r["m"]["heldout_acc"], 2),
                            train_loss=round(r["m"]["train_loss"], 4), heldout_loss=round(r["m"]["heldout_loss"], 4),
                            fit=r["verdict"], data=r["data_note"], train_secs=r["train_secs"])
@@ -342,6 +453,7 @@ class Experiment:
             before = sum(x["kind"] == "passed" for x in self.judge_results)
             after = sum(x["kind"] == "passed" for x in res)
             if after - before >= MIN_GAIN:
+                self.b.forget(saved)
                 self.version += 1
                 self.judge_acc, self.judge_results = acc, res
                 kept_names.append(r["cand"]["name"])
@@ -360,8 +472,10 @@ class Experiment:
         for r in results:
             m = r.get("m")
             self.history.append({"round": rnd, "n": r["n"], "name": r["cand"]["name"], "summary":
-                                 spec.summary(r["cand"]) + (f"; measured train sample {m['train_acc']:.1f}%, held-out "
-                                                            f"{m['heldout_acc']:.1f}%, {r['verdict']}" if m else ""),
+                                 spec.summary(r["cand"]) + (f"; data: {r['data_note'][:160]}; measured train "
+                                                            f"sample {m['train_acc']:.1f}%, held-out "
+                                                            f"{m['heldout_acc']:.1f}%, {r['verdict']}; trained in "
+                                                            f"{r['train_secs']} s" if m else ""),
                                  "outcome": r["outcome"]})
             self.log(f"  candidate {r['n']} {r['cand']['name']}: {r['outcome']}")
 
@@ -401,7 +515,8 @@ class Experiment:
             top = sorted(r["shift"].items(), key=lambda kv: -kv[1])[:6]
             lines.append(
                 head + f"\n  data: {r['data_note']}\n  training loss {r['loss_first']} -> {r['loss_last']} "
-                f"({r['train_secs']} s)\n  measured: train sample {m['train_acc']:.1f}% "
+                f"({r['train_secs']} s for {c['steps']} steps, {r['train_secs'] / max(c['steps'], 1):.2f} s per "
+                f"step at batch {c['batch_size']})\n  measured: train sample {m['train_acc']:.1f}% "
                 f"({m['train_acc'] - k['train_sample_acc']:+.1f}), held-out {m['heldout_acc']:.1f}% "
                 f"({m['heldout_acc'] - k['heldout_acc']:+.1f}), train loss {m['train_loss']:.4f}, held-out loss "
                 f"{m['heldout_loss']:.4f}\n  fit: {r['verdict']}: {r['fit_why']}\n  how it fails: "
@@ -420,10 +535,13 @@ class Experiment:
             json.dump(out, f, indent=1, default=str)
 
     def run(self):
-        self.baseline()
-        for rnd in range(1, self.rounds + 1):
-            self.run_round(rnd)
-        if self.save_model and self.version > 0:
-            self.status("saving the kept model")
-            self.b.save(os.path.join(self.out_dir, "kept-model"))
-        self.status("run finished")
+        try:
+            self.baseline()
+            for rnd in range(1, self.rounds + 1):
+                self.run_round(rnd)
+            if self.save_model and self.version > 0:
+                self.status("saving the kept model")
+                self.b.save(os.path.join(self.out_dir, "kept-model"))
+            self.status("run finished")
+        finally:
+            self.tester.close()
